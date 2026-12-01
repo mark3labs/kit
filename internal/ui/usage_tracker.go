@@ -320,14 +320,30 @@ func (ut *UsageTracker) StartTurn() {
 }
 
 // Reset clears all accumulated usage statistics, resetting both session totals
-// and current-turn information to their initial empty state. This is typically
-// used when starting a new conversation or clearing usage history.
+// and current-turn information to their initial empty state. It also sets the
+// context fill to zero. This is typically used when starting a new, empty
+// conversation or clearing usage history.
 func (ut *UsageTracker) Reset() {
 	ut.mu.Lock()
 	defer ut.mu.Unlock()
+	ut.resetStatsLocked()
+	ut.contextTokens = 0
+}
+
+// ResetStats clears the session totals and the current-turn usage, and keeps
+// the context fill. Use it when the conversation changes to one that already
+// has history (a fork): the spend starts again from zero, but the context
+// window is not empty, and the app layer has set its fill for that history.
+func (ut *UsageTracker) ResetStats() {
+	ut.mu.Lock()
+	defer ut.mu.Unlock()
+	ut.resetStatsLocked()
+}
+
+// resetStatsLocked clears the usage statistics. The caller must hold ut.mu.
+func (ut *UsageTracker) resetStatsLocked() {
 	ut.sessionStats = SessionStats{}
 	ut.turnStats = nil
-	ut.contextTokens = 0
 	ut.usageUnreported = false // new conversation: don't presume the provider is silent
 }
 

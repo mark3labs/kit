@@ -5427,9 +5427,10 @@ func (m *AppModel) performFork(targetID string, isUser bool, userText string) te
 		return nil
 	}
 
-	// Reset usage statistics for the new session.
+	// Reset usage statistics for the new session. The fork has the history up
+	// to the target, so the context fill that ForkSession set for it stays.
 	if m.usageTracker != nil {
-		m.usageTracker.Reset()
+		m.usageTracker.ResetStats()
 	}
 
 	// Clear the scroll list and populate all messages from the forked history.
@@ -7411,11 +7412,9 @@ func (m *AppModel) handleAppMessage(msg tea.Msg, cmds []tea.Cmd) (tea.Model, tea
 		// Refresh content to show the finalized message.
 		m.refreshContent()
 
-		// Reset context token display — the pre-compaction count is stale.
-		// The next API call will set the accurate post-compaction value.
-		if m.usageTracker != nil {
-			m.usageTracker.SetContextTokens(0)
-		}
+		// The context token display is already correct here: the app layer
+		// sets it to the fill of the compacted conversation before it sends
+		// this event (see App.syncContextEstimate).
 
 		// Print stats as a separate system message.
 		saved := msg.OriginalTokens - msg.CompactedTokens

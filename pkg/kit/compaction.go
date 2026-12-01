@@ -48,7 +48,8 @@ func (m *Kit) reserveTokensForModel(info *ModelInfo) int {
 // definitions, and other overhead that the heuristic cannot account for.
 // After compaction the baseline is adjusted down by the estimated reduction
 // rather than discarded, so the overhead stays accounted for until the next
-// API response refreshes the count.
+// API response refreshes the count. The baseline is adjusted down in the same
+// way when messages leave the active branch (for example after [Kit.Branch]).
 func (m *Kit) ShouldCompact() bool {
 	info := m.GetModelInfo()
 	if info == nil || info.Limit.Context <= 0 {
@@ -56,19 +57,74 @@ func (m *Kit) ShouldCompact() bool {
 	}
 
 	reserveTokens := m.reserveTokensForModel(info)
+	messages := m.session.GetMessages()
 
 	// Prefer the real API-reported token count when available.
-	m.lastInputTokensMu.RLock()
-	realTokens := m.lastInputTokens
-	m.lastInputTokensMu.RUnlock()
-
-	if realTokens > 0 {
+	if realTokens := m.contextBaseline(compaction.EstimateMessageTokens(messages)); realTokens > 0 {
 		return realTokens > info.Limit.Context-reserveTokens
 	}
 
 	// Fall back to text-based heuristic before first turn completes.
-	messages := m.session.GetMessages()
 	return compaction.ShouldCompact(convertToLLMMessages(messages), info.Limit.Context, reserveTokens)
+}
+
+// setContextBaseline records the provider-reported context token count,
+// together with the text-based estimate of the session messages at this
+// moment. Call it when the session holds the conversation that the count
+// describes.
+func (m *Kit) setContextBaseline(tokens int) {
+	estimate := 0
+	if tokens > 0 {
+		estimate = compaction.EstimateMessageTokens(m.session.GetMessages())
+	}
+	m.lastInputTokensMu.Lock()
+	m.lastInputTokens = tokens
+	m.lastInputEstimate = estimate
+	m.lastInputTokensMu.Unlock()
+}
+
+// contextBaseline returns the provider-reported context token count, lowered
+// by the messages that left the active branch after the provider reported it
+// (see adjustForRemovedMessages). estimateNow is the text-based estimate of
+// the present session messages. It returns 0 when no response has reported a
+// count for this session; callers then use the text-based estimate.
+func (m *Kit) contextBaseline(estimateNow int) int {
+	m.lastInputTokensMu.RLock()
+	tokens, estimateThen := m.lastInputTokens, m.lastInputEstimate
+	m.lastInputTokensMu.RUnlock()
+	return adjustForRemovedMessages(tokens, estimateThen, estimateNow)
+}
+
+// adjustForRemovedMessages lowers the provider-reported context token count
+// for messages that left the active branch after the provider reported it:
+// /undo and /retry remove the last turn, and tree navigation moves the leaf.
+// No API response describes the shorter conversation, so the text-based
+// estimate of the removed messages (estimateThen − estimateNow) is subtracted
+// from the count. This keeps the overhead that the estimate cannot see
+// (system prompt, tool schemas).
+//
+// Only a decrease of the estimate changes the count:
+//
+//   - Messages added after the report (the next prompt, a failed turn) are
+//     not in the count. The estimate does not add them, because it can be
+//     much too large for attached files, and that would start a compaction
+//     that is not necessary.
+//   - A failed turn that is then removed (/retry) brings the estimate back to
+//     its value at the time of the report, so the count does not change.
+//     That is correct: the count never included the failed turn.
+//
+// The result is not below the estimate of the present messages, and not
+// above the reported count. Returns 0 when reportedTokens is 0 or less (no
+// response has reported a count).
+func adjustForRemovedMessages(reportedTokens, estimateThen, estimateNow int) int {
+	if reportedTokens <= 0 {
+		return 0
+	}
+	removed := estimateThen - estimateNow
+	if removed <= 0 {
+		return reportedTokens
+	}
+	return max(reportedTokens-removed, min(estimateNow, reportedTokens))
 }
 
 // GetContextStats returns current context usage statistics including
@@ -79,16 +135,20 @@ func (m *Kit) ShouldCompact() bool {
 // response. This is significantly more accurate than the text-based heuristic
 // because it includes system prompts, tool definitions, and other overhead
 // that the heuristic cannot account for.
+//
+// The API-reported count describes the conversation of that response. When
+// messages leave the active branch after it (for example after [Kit.Branch]),
+// the estimate of the removed messages is subtracted from the count, so
+// EstimatedTokens follows the shorter conversation before the next response.
 func (m *Kit) GetContextStats() ContextStats {
 	messages := m.session.GetMessages()
+	heuristic := compaction.EstimateMessageTokens(messages)
 
 	// Prefer the real API-reported input token count when available.
-	m.lastInputTokensMu.RLock()
-	estimated := m.lastInputTokens
-	m.lastInputTokensMu.RUnlock()
+	estimated := m.contextBaseline(heuristic)
 	if estimated == 0 {
 		// Fall back to heuristic before first turn completes.
-		estimated = compaction.EstimateMessageTokens(messages)
+		estimated = heuristic
 	}
 
 	stats := ContextStats{
@@ -303,9 +363,17 @@ func (m *Kit) persistAndEmitCompaction(
 	// call could overflow the real context window (issue #80). Keeping the
 	// API baseline preserves that overhead; the next API response replaces
 	// the estimate with the accurate post-compaction count.
-	m.lastInputTokensMu.Lock()
-	m.lastInputTokens = adjustPostCompactionTokens(m.lastInputTokens, originalTokens, compactedTokens)
-	m.lastInputTokensMu.Unlock()
+	//
+	// originalTokens is the estimate of the messages before this compaction.
+	// If messages left the branch after the provider reported the count
+	// (/undo, then /compact), the count is first lowered for them. The new
+	// baseline is then recorded with the estimate of the compacted session,
+	// so contextBaseline does not subtract the same reduction again.
+	m.lastInputTokensMu.RLock()
+	reported, estimateThen := m.lastInputTokens, m.lastInputEstimate
+	m.lastInputTokensMu.RUnlock()
+	reported = adjustForRemovedMessages(reported, estimateThen, originalTokens)
+	m.setContextBaseline(adjustPostCompactionTokens(reported, originalTokens, compactedTokens))
 
 	m.events.emit(CompactionEvent{
 		Summary:         summary,

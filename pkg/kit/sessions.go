@@ -62,15 +62,37 @@ func (m *Kit) GetTreeSession() *TreeManager {
 }
 
 // SetSessionManager replaces the session manager on a Kit instance.
+//
+// The token count that the provider reported for the previous session is
+// dropped: until the next response, ShouldCompact and GetContextStats
+// estimate from the messages of the new session.
 func (m *Kit) SetSessionManager(sm SessionManager) {
 	m.session = sm
+	m.resetContextBaseline()
 }
 
 // SetTreeSession sets the default file-backed tree session on a Kit instance,
 // replacing any custom SessionManager. GetTreeSession returns nil while a
 // custom SessionManager is in use.
+//
+// The token count that the provider reported for the previous session is
+// dropped: until the next response, ShouldCompact and GetContextStats
+// estimate from the messages of the new session.
 func (m *Kit) SetTreeSession(ts *TreeManager) {
 	m.session = NewTreeManagerAdapter(ts)
+	m.resetContextBaseline()
+}
+
+// resetContextBaseline drops the provider-reported token count. That count
+// describes the conversation of the last request. When another session
+// replaces that conversation, the count is wrong for it: a stale value would
+// start a compaction that the new session does not need, or stop one that it
+// does need, and would give the usage of the old session to GetContextStats.
+func (m *Kit) resetContextBaseline() {
+	m.lastInputTokensMu.Lock()
+	m.lastInputTokens = 0
+	m.lastInputEstimate = 0
+	m.lastInputTokensMu.Unlock()
 }
 
 // GetSessionPath returns the file path of the active session, or empty

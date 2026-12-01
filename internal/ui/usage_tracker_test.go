@@ -193,3 +193,88 @@ func TestUsageTracker_TurnStatsAccumulateAcrossSteps(t *testing.T) {
 		t.Errorf("session RequestCount = %d; want 4", session.RequestCount)
 	}
 }
+
+// TestUsageTracker_ResetStatsKeepsContextFill verifies the two resets. Reset
+// is for a new, empty conversation: it clears the usage and the context
+// fill. ResetStats is for a conversation that already has history (a fork):
+// it clears the usage and keeps the context fill.
+func TestUsageTracker_ResetStatsKeepsContextFill(t *testing.T) {
+	modelInfo := &models.ModelInfo{
+		ID:    "claude-3-5-sonnet-20241022",
+		Cost:  models.Cost{Input: 3.0, Output: 15.0},
+		Limit: models.Limit{Context: 200000},
+	}
+	tracker := NewUsageTracker(modelInfo, "anthropic", 80, false)
+	tracker.UpdateUsage(1000, 500, 0, 0)
+	tracker.SetUsageUnreported(true)
+	tracker.SetContextTokens(12000)
+
+	tracker.ResetStats()
+	if stats := tracker.GetSessionStats(); stats != (SessionStats{}) {
+		t.Errorf("ResetStats: session stats = %+v, want zero", stats)
+	}
+	if turn := tracker.GetTurnStats(); turn != nil {
+		t.Errorf("ResetStats: turn stats = %+v, want nil", turn)
+	}
+	if tracker.usageUnreported {
+		t.Error("ResetStats: usageUnreported is still set")
+	}
+	if tracker.contextTokens != 12000 {
+		t.Errorf("ResetStats: context tokens = %d, want 12000", tracker.contextTokens)
+	}
+	if rendered := stripAnsi(tracker.RenderUsageInfo()); rendered != "12.0K 6% · $0" {
+		t.Errorf("ResetStats: rendered %q, want %q", rendered, "12.0K 6% · $0")
+	}
+
+	tracker.UpdateUsage(1000, 500, 0, 0)
+	tracker.Reset()
+	if stats := tracker.GetSessionStats(); stats != (SessionStats{}) {
+		t.Errorf("Reset: session stats = %+v, want zero", stats)
+	}
+	if tracker.contextTokens != 0 {
+		t.Errorf("Reset: context tokens = %d, want 0", tracker.contextTokens)
+	}
+}
+
+// forkingController is a stubAppController whose ForkSession succeeds. As
+// the app layer does, it sets the context fill for the history of the fork.
+type forkingController struct {
+	*stubAppController
+	tracker    *UsageTracker
+	forkTokens int
+}
+
+func (c *forkingController) ForkSession(_, _ string) error {
+	c.tracker.SetContextTokens(c.forkTokens)
+	return nil
+}
+
+// TestPerformForkKeepsContextOfFork verifies that /fork starts the spend of
+// the new session from zero and does not empty the context monitor: the fork
+// has the history up to the target.
+func TestPerformForkKeepsContextOfFork(t *testing.T) {
+	tracker := NewUsageTracker(&models.ModelInfo{
+		ID:    "claude-3-5-sonnet-20241022",
+		Cost:  models.Cost{Input: 3.0, Output: 15.0},
+		Limit: models.Limit{Context: 200000},
+	}, "anthropic", 80, false)
+	tracker.UpdateUsage(1000, 500, 0, 0)
+	tracker.SetContextTokens(40000)
+
+	ctrl := &forkingController{
+		stubAppController: &stubAppController{hasSession: true},
+		tracker:           tracker,
+		forkTokens:        12000,
+	}
+	m, _, _ := newTestAppModel(ctrl)
+	m.usageTracker = tracker
+
+	m.performFork("entry-id", false, "")
+
+	if stats := tracker.GetSessionStats(); stats != (SessionStats{}) {
+		t.Errorf("session stats after the fork = %+v, want zero", stats)
+	}
+	if tracker.contextTokens != 12000 {
+		t.Errorf("context tokens after the fork = %d, want the 12000 of the forked history", tracker.contextTokens)
+	}
+}

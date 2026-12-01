@@ -153,7 +153,7 @@ func New(opts Options, initialMessages []kit.LLMMessage) *App {
 	// any caller blocking on it via WaitForIdle should be released immediately.
 	idleCh := make(chan struct{})
 	close(idleCh)
-	return &App{
+	a := &App{
 		opts:       opts,
 		store:      NewMessageStoreWithMessages(initialMessages),
 		rootCtx:    rootCtx,
@@ -162,6 +162,34 @@ func New(opts Options, initialMessages []kit.LLMMessage) *App {
 		cancelStep: func() {},
 		idleCh:     idleCh,
 	}
+	// A session resumed at startup (--continue, --session) already fills
+	// part of the context window. Show that now, not after the first turn.
+	a.syncContextEstimate()
+	return a
+}
+
+// syncContextEstimate sets the context fill of the usage tracker from the
+// SDK estimate of the active session. Call it when the conversation changes
+// and no provider response describes the result:
+//
+//   - a conversation is loaded: at startup, and after the session is
+//     replaced (/resume, /import, /fork, /new);
+//   - the last turn is removed (/undo, /retry);
+//   - older messages are replaced by a summary (/compact).
+//
+// For a loaded conversation the value is an estimate from the message text.
+// It does not include the system prompt and the tool definitions, thus it is
+// a small quantity below the count that the first response reports. An empty
+// session gives 0. After /undo, /retry and /compact the SDK starts from the
+// last count that the provider reported and subtracts the estimate of the
+// messages that left the context, so that overhead stays in the value.
+//
+// The next response replaces the value (see recordStepUsage).
+func (a *App) syncContextEstimate() {
+	if a.opts.UsageTracker == nil || a.opts.Kit == nil {
+		return
+	}
+	a.opts.UsageTracker.SetContextTokens(a.opts.Kit.GetContextStats().EstimatedTokens)
 }
 
 // setBusyLocked is the single chokepoint for mutating a.busy. It keeps the
@@ -501,6 +529,10 @@ func (a *App) GetTreeSession() *session.TreeManager {
 // SwitchTreeSession replaces the active tree session with a new one and
 // reloads the in-memory message store from the new session's messages.
 // The old tree session is closed. Used by /resume to switch sessions.
+//
+// The context fill of the usage tracker is set to the estimate for the new
+// session, so the status bar does not show 0 (or the fill of the old
+// session) until the first turn.
 func (a *App) SwitchTreeSession(ts *session.TreeManager) {
 	// Close old session.
 	if old := a.opts.TreeSession; old != nil {
@@ -515,6 +547,7 @@ func (a *App) SwitchTreeSession(ts *session.TreeManager) {
 	a.store.Clear()
 	if ts != nil {
 		a.store.Replace(ts.GetLLMMessages())
+		a.syncContextEstimate()
 	}
 }
 
@@ -636,6 +669,10 @@ func (a *App) PopLastUserMessage() (string, []kit.LLMFilePart, error) {
 	a.store.Clear()
 	a.store.Replace(ts.GetLLMMessages())
 
+	// The removed turn no longer fills the context window. Show that now:
+	// /undo sends no request, so no response would correct the value.
+	a.syncContextEstimate()
+
 	return prompt, files, nil
 }
 
@@ -709,6 +746,9 @@ func (a *App) CompactConversation(customInstructions string) error {
 		if a.opts.TreeSession != nil {
 			a.store.Replace(a.opts.TreeSession.GetLLMMessages())
 		}
+		// Show the context fill of the compacted conversation before the
+		// TUI gets the result, not 0 until the next response.
+		a.syncContextEstimate()
 
 		a.sendEvent(CompactCompleteEvent{
 			Summary:         result.Summary,
@@ -774,6 +814,9 @@ func (a *App) CompactAsync(customInstructions string, onComplete func(), onError
 		if a.opts.TreeSession != nil {
 			a.store.Replace(a.opts.TreeSession.GetLLMMessages())
 		}
+		// Show the context fill of the compacted conversation before the
+		// TUI gets the result, not 0 until the next response.
+		a.syncContextEstimate()
 
 		a.sendEvent(CompactCompleteEvent{
 			Summary:         result.Summary,

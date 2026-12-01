@@ -154,8 +154,16 @@ type Kit struct {
 	// most recent turn. Used by GetContextStats() to return accurate usage
 	// instead of the text-based heuristic which misses system prompts,
 	// tool definitions, etc.
+	//
+	// lastInputEstimate is the text-based estimate of the session messages
+	// at the moment lastInputTokens was recorded. contextBaseline compares
+	// it with the estimate of the present messages, so the count follows
+	// messages that leave the active branch (undo, retry, tree navigation)
+	// before the next API response. Both fields are guarded by
+	// lastInputTokensMu; write them through setContextBaseline.
 	lastInputTokensMu sync.RWMutex
 	lastInputTokens   int
+	lastInputEstimate int
 
 	// subagentListeners holds per-tool-call event listeners registered via
 	// SubscribeSubagent(). Keyed by toolCallID → *subagentListenerSet.
@@ -3454,11 +3462,12 @@ func (m *Kit) runTurnLocked(ctx context.Context, promptLabel string, prompt stri
 	// categories: non-cached input, cache reads, cache writes, and output.
 	// With Anthropic prompt caching, InputTokens can be near-zero while
 	// CacheReadTokens/CacheCreationTokens hold the bulk of the context.
+	// The messages of the turn are in the session at this point (see
+	// persistGenerationRemainder above), so the estimate that
+	// setContextBaseline records covers the same conversation as the count.
 	if result.FinalResponse != nil {
 		u := result.FinalResponse.Usage
-		m.lastInputTokensMu.Lock()
-		m.lastInputTokens = int(u.InputTokens) + int(u.CacheReadTokens) + int(u.CacheCreationTokens) + int(u.OutputTokens)
-		m.lastInputTokensMu.Unlock()
+		m.setContextBaseline(int(u.InputTokens) + int(u.CacheReadTokens) + int(u.CacheCreationTokens) + int(u.OutputTokens))
 	}
 
 	stopReason := result.StopReason
