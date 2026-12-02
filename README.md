@@ -25,7 +25,7 @@ A powerful, extensible AI coding agent CLI with multi-provider support, built-in
 ## Features
 
 - **Multi-Provider LLM Support**: Anthropic, OpenAI, Google Gemini, Ollama, Azure OpenAI, AWS Bedrock, OpenRouter, and more
-- **Built-in Core Tools**: shell (configurable shell, bash by default, with interactive sudo password prompt), read, write, edit, grep, find, ls, subagent - no MCP overhead
+- **Built-in Core Tools**: shell (configurable shell, bash by default, with interactive sudo password prompt), read, write, edit, grep, find, ls, subagent, todo (task checklist, off by default; enable via `CoreToolList` or `--include-core-tools`) - no MCP overhead
 - **Named Agents**: Reusable subagent presets defined in markdown with per-agent tool allowlists, advertised to the LLM for delegation. A built-in status bar above parent activity shows active runs and recent results
 - **Smart @ Attachments**: Binary files auto-detected via MIME type, MCP resources via `@mcp:server:uri`
 - **MCP Integration**: Connect external MCP servers for expanded capabilities
@@ -389,7 +389,7 @@ mcpServers:
 --no-extensions          Disable all extensions
 --no-core-tools          Disable all built-in core tools (shell, read, write, edit, grep, find, ls, subagent)
 --include-core-tools
---exclude-core-tools     Mutually exclusive lists of core tool names to include or not to include in agent
+--exclude-core-tools     Mutually exclusive lists of core tool names to include or not to include in agent. Note: --include-core-tools replaces the default list, so specify the full list of names to retain defaults alongside todo (e.g. --include-core-tools bash,read,write,edit,grep,find,ls,subagent,jobs_list,jobs_get,jobs_cancel,jobs_wait,codemode,todo)
 --codemode               Enable code mode (default on; --codemode=false disables): the model can run JavaScript that calls the other tools
 --shell                  Shell the shell tool runs commands through, e.g. "/bin/dash" or "busybox ash" (default "bash")
 
@@ -1007,7 +1007,8 @@ host, err := kit.New(ctx, &kit.Options{
     DisableCoreTools: true,                // Disable all built-in core tools; also controllable via
                                            // --no-core-tools flag, KIT_NO_CORE_TOOLS env var,
                                            // or no-core-tools: true in .kit.yml
-    CoreToolList      []string,            // List of core tool names to  register. If empty (default), include all.
+    CoreToolList:     []string,            // List of core tool names to register. If empty/nil, includes default core tools.
+                                           // Use to enable optional tools like "todo" (e.g. append(kit.DefaultCoreToolNames(), "todo")).
                                            // DisableCoreTools has precedence.
 
     // Configuration

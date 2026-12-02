@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"testing"
 
 	"charm.land/fantasy"
@@ -62,4 +63,97 @@ func TestComposeAllTools_DedupesInheritedMCPTools(t *testing.T) {
 	if seen["echo__greet"] != 1 {
 		t.Errorf("expected echo__greet exactly once, got %d", seen["echo__greet"])
 	}
+}
+
+// TestComposeAllTools_UserToolOverridesCoreTool verifies the core tool precedence rule:
+// when a built-in core tool is enabled, it takes precedence over an extra tool with the
+// same name (the user tool is ignored). When the core tool is disabled (not in coreTools),
+// the user tool is used.
+func TestComposeAllTools_UserToolOverridesCoreTool(t *testing.T) {
+	coreTodo := newTestTool("todo")
+	userTodo := fantasy.NewAgentTool("todo", "user custom todo description", func(ctx context.Context, _ struct{}, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
+		return fantasy.NewTextResponse("user tool called"), nil
+	})
+
+	// 1. Core tool is enabled: core tool wins, user tool is ignored.
+	a := &Agent{
+		coreTools: []fantasy.AgentTool{
+			newTestTool("read"),
+			coreTodo,
+			newTestTool("write"),
+		},
+		extraTools: []fantasy.AgentTool{
+			userTodo,
+		},
+	}
+
+	tools := a.composeAllTools()
+
+	var foundTodo fantasy.AgentTool
+	for _, tool := range tools {
+		if tool.Info().Name == "todo" {
+			foundTodo = tool
+			break
+		}
+	}
+	if foundTodo == nil {
+		t.Fatal("expected todo tool in composed tools")
+	}
+	if foundTodo != coreTodo {
+		t.Errorf("expected core todo tool to take precedence over user tool, got: %q", foundTodo.Info().Description)
+	}
+
+	// Also verify GetTools exhibits the same behavior
+	getTools := a.GetTools()
+	foundInGet := false
+	for _, tool := range getTools {
+		if tool.Info().Name == "todo" {
+			foundInGet = true
+			if tool != coreTodo {
+				t.Errorf("GetTools: expected core todo tool to take precedence, got: %q", tool.Info().Description)
+			}
+		}
+	}
+	if !foundInGet {
+		t.Fatal("GetTools: expected todo tool to be present")
+	}
+
+	// 2. Core tool is disabled (not in coreTools): user tool is used.
+	aDisabled := &Agent{
+		coreTools: []fantasy.AgentTool{
+			newTestTool("read"),
+			newTestTool("write"),
+		},
+		extraTools: []fantasy.AgentTool{
+			userTodo,
+		},
+	}
+
+	toolsDisabled := aDisabled.composeAllTools()
+	foundUserTodo := false
+	for _, tool := range toolsDisabled {
+		if tool.Info().Name == "todo" {
+			foundUserTodo = true
+			if tool.Info().Description != "user custom todo description" {
+				t.Errorf("expected user todo tool when core tool disabled, got: %q", tool.Info().Description)
+			}
+		}
+	}
+	if !foundUserTodo {
+		t.Fatal("expected user todo tool to be present when core tool is disabled")
+	}
+}
+
+func TestWarnCoreToolCollisions(t *testing.T) {
+	// Should not panic on empty lists
+	warnCoreToolCollisions(nil, nil)
+
+	// Collides with enabled core tool (e.g. read)
+	warnCoreToolCollisions([]fantasy.AgentTool{newTestTool("read")}, []fantasy.AgentTool{newTestTool("read")})
+
+	// Does not collide when core tool is not enabled
+	warnCoreToolCollisions([]fantasy.AgentTool{newTestTool("write")}, []fantasy.AgentTool{newTestTool("read")})
+
+	// Non-core tool collision (e.g. extension loaded twice in subagent) does not warn
+	warnCoreToolCollisions([]fantasy.AgentTool{newTestTool("my_custom_ext")}, []fantasy.AgentTool{newTestTool("my_custom_ext")})
 }

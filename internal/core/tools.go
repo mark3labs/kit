@@ -52,6 +52,18 @@ type ToolConfig struct {
 	// CodeMode configures the code mode tool. Nil uses the defaults. Only
 	// the code mode tool consumes this.
 	CodeMode *CodeModeConfig
+	// TodoStore provides storage for the todo tool. Nil uses an in-memory store.
+	TodoStore TodoStore
+}
+
+// WithTodoStore sets the TodoStore for the todo tool.
+// An explicitly configured store takes precedence over default session-backed
+// storage. If no store is configured, the tool uses an in-memory store (or
+// the store injected into context via ContextWithTodoStore).
+func WithTodoStore(store TodoStore) ToolOption {
+	return func(c *ToolConfig) {
+		c.TodoStore = store
+	}
 }
 
 // WithImageLimits bounds the images the read tool attaches to a message. A
@@ -185,6 +197,7 @@ var coreTools = map[string]initTool{
 	"jobs_get":    NewJobsGetTool,
 	"jobs_cancel": NewJobsCancelTool,
 	"jobs_wait":   NewJobsWaitTool,
+	"todo":        NewTodoTool,
 
 	CodeModeToolName: NewCodeModeTool,
 }
@@ -196,7 +209,13 @@ func ListAllCoreToolNames() []string {
 
 // DefaultCoreToolNames returns the core tools enabled when none are named.
 func DefaultCoreToolNames() []string {
-	return ListAllCoreToolNames()
+	var names []string
+	for _, name := range ListAllCoreToolNames() {
+		if name != "todo" {
+			names = append(names, name)
+		}
+	}
+	return names
 }
 
 // CodingTools returns the default set of core tools for a coding agent:

@@ -519,6 +519,9 @@ func NewAgent(ctx context.Context, agentConfig *AgentConfig) (*Agent, error) {
 		coreTools = core.ListedTools(agentConfig.CoreToolList, toolOpts...)
 	}
 
+	// Warn if any user-provided extra tools collide with enabled built-in core tools.
+	warnCoreToolCollisions(coreTools, agentConfig.ExtraTools)
+
 	// Build the initial tool list: core tools + extension tools (no MCP yet).
 	allTools := make([]fantasy.AgentTool, len(coreTools))
 	copy(allTools, coreTools)
@@ -1242,6 +1245,45 @@ func (a *Agent) GetTools() []fantasy.AgentTool {
 	return dedupeToolsByName(selected)
 }
 
+// warnCoreToolCollisions logs a warning when extra tools (extensions, ExtraTools,
+// AddTools) collide with an enabled built-in core tool. When names collide,
+// Kit keeps the core tool and ignores the extra tool; to use the custom tool,
+// the user must disable the core tool, for example with --exclude-core-tools <name>.
+func warnCoreToolCollisions(coreTools, extraTools []fantasy.AgentTool) {
+	if len(extraTools) == 0 || len(coreTools) == 0 {
+		return
+	}
+	builtInCore := make(map[string]struct{})
+	for _, name := range core.ListAllCoreToolNames() {
+		builtInCore[core.NormalizeCoreToolName(name)] = struct{}{}
+	}
+
+	enabledCore := make(map[string]struct{})
+	for _, t := range coreTools {
+		if t == nil {
+			continue
+		}
+		name := core.NormalizeCoreToolName(t.Info().Name)
+		if _, isBuiltIn := builtInCore[name]; isBuiltIn {
+			enabledCore[name] = struct{}{}
+		}
+	}
+
+	warned := make(map[string]struct{})
+	for _, t := range extraTools {
+		if t == nil {
+			continue
+		}
+		name := core.NormalizeCoreToolName(t.Info().Name)
+		if _, isEnabledCore := enabledCore[name]; isEnabledCore {
+			if _, alreadyWarned := warned[name]; !alreadyWarned {
+				warned[name] = struct{}{}
+				log.Warn(fmt.Sprintf("tool %q collides with an enabled built-in core tool and will be ignored; to use the custom tool, disable the core tool, for example with --exclude-core-tools %s", t.Info().Name, t.Info().Name))
+			}
+		}
+	}
+}
+
 // GetCoreToolCount returns the number of core tools.
 func (a *Agent) GetCoreToolCount() int {
 	return len(a.coreTools)
@@ -1306,6 +1348,7 @@ func (a *Agent) GetExtraTools() []fantasy.AgentTool {
 // can't race other fantasyAgent rebuilds (SetSystemPrompt, SetModel, MCP).
 func (a *Agent) SetExtraTools(extraTools []fantasy.AgentTool) {
 	a.toolsMu.Lock()
+	warnCoreToolCollisions(a.coreTools, extraTools)
 	a.extraTools = append([]fantasy.AgentTool(nil), extraTools...)
 	a.toolsMu.Unlock()
 

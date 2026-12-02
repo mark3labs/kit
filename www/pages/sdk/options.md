@@ -226,7 +226,7 @@ when embedding Kit as a library.
 | `Tools` | `[]Tool` | — | Replace default core tools; MCP and extension tools remain |
 | `ExtraTools` | `[]Tool` | — | Additional tools alongside core/MCP/extension tools |
 | `DisableCoreTools` | `bool` | `false` | Use no core tools (0 tools, for chat-only) |
-| `CoreToolList` | `[]string` | — | Allow-list of core tool names; empty/nil means all. Build with [`FilterCoreToolNames`](/sdk/overview#filtering-core-tools) from include/exclude filters. |
+| `CoreToolList` | `[]string` | — | Allow-list of core tool names; empty/nil means default core tools. Build with [`FilterCoreToolNames`](/sdk/overview#filtering-core-tools) from include/exclude filters, or include optional tools like `"todo"` (e.g. `append(kit.DefaultCoreToolNames(), "todo")`). |
 | `WorkDir` | `string` | process cwd | Directory the core file and shell tools resolve relative paths against and run commands in. Subagents inherit it. |
 | `CoreToolOptions` | `[]ToolOption` | — | Extra options for the core tools, applied last. Use [`WithFileSystem`](#routing-file-access-and-commands) and [`WithCommandRunner`](#routing-file-access-and-commands) here. Subagents inherit them. |
 | `NoExtensions` | `bool` | `false` | Disable Yaegi extension loading |
@@ -562,6 +562,20 @@ from include/exclude filters with
 ```go
 list, _ := kit.FilterCoreToolNames(nil, []string{"bash", "write"}) // drop two
 host, _ := kit.New(ctx, &kit.Options{CoreToolList: list})
+```
+
+The `todo` core tool provides structured task checklists persisted in the session store. It is off by default; enable it by appending `"todo"` to the default list:
+
+```go
+host, _ := kit.New(ctx, &kit.Options{
+    CoreToolList: append(kit.DefaultCoreToolNames(), "todo"),
+})
+```
+
+From the CLI, `--include-core-tools` replaces the default list (it sets the allow-list), so specify the full list of names to retain defaults alongside `todo`:
+
+```bash
+kit --include-core-tools bash,read,write,edit,grep,find,ls,subagent,jobs_list,jobs_get,jobs_cancel,jobs_wait,codemode,todo
 ```
 
 `DisableCoreTools: true` is the chat-only shortcut for an empty core set.
