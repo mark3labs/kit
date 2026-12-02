@@ -513,16 +513,20 @@ func TestDisableCoreTools(t *testing.T) {
 }
 
 func TestCoreToolList(t *testing.T) {
-	requireAnthropicAuth(t)
+	// The test reads the tool names and sends no prompt, so a placeholder
+	// key is sufficient. It thus runs where no credentials are available.
+	t.Setenv("OPENAI_API_KEY", "sk-test")
 
 	ctx := context.Background()
 	t.Run("Test wether empty CoreToolList adds all tools", func(t *testing.T) {
 		defer resetViper()
 		host, err := kit.New(ctx, &kit.Options{
+			Model:        "openai/gpt-4o-mini",
 			Quiet:        true,
 			NoSession:    true,
 			NoSkills:     true, // Keep core-tool assertions independent of local skill discovery.
 			NoExtensions: true,
+			SkipConfig:   true,
 		})
 		if err != nil {
 			t.Fatalf("Failed to create Kit with DisableCoreTools: %v", err)
@@ -538,10 +542,12 @@ func TestCoreToolList(t *testing.T) {
 	t.Run("Test ToolList populated with two valid and one invalid tool name", func(t *testing.T) {
 		defer resetViper()
 		host, err := kit.New(ctx, &kit.Options{
+			Model:        "openai/gpt-4o-mini",
 			Quiet:        true,
 			NoSession:    true,
 			NoSkills:     true, // Keep core-tool assertions independent of local skill discovery.
 			NoExtensions: true,
+			SkipConfig:   true,
 			CoreToolList: []string{"subagent", "bash", "deadbeef"},
 		})
 		if err != nil {
