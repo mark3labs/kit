@@ -389,7 +389,7 @@ mcpServers:
 --no-extensions          Disable all extensions
 --no-core-tools          Disable all built-in core tools (shell, read, write, edit, grep, find, ls, subagent)
 --include-core-tools
---exclude-core-tools     Mutually exclusive lists of core tool names to include or not to include in agent. Note: --include-core-tools replaces the default list, so specify the full list of names to retain defaults alongside todo (e.g. --include-core-tools bash,read,write,edit,grep,find,ls,subagent,jobs_list,jobs_get,jobs_cancel,jobs_wait,codemode,todo)
+--exclude-core-tools     Mutually exclusive lists of core tool names to include or not to include in agent. Note: --include-core-tools replaces the default list, so specify the full list of names to retain defaults alongside todo (e.g. --include-core-tools shell,read,write,edit,grep,find,ls,subagent,jobs_list,jobs_get,jobs_cancel,jobs_wait,codemode,todo)
 --codemode               Enable code mode (default on; --codemode=false disables): the model can run JavaScript that calls the other tools
 --shell                  Shell the shell tool runs commands through, e.g. "/bin/dash" or "busybox ash" (default "bash")
 

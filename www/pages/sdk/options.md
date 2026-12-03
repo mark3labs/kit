@@ -575,7 +575,7 @@ host, _ := kit.New(ctx, &kit.Options{
 From the CLI, `--include-core-tools` replaces the default list (it sets the allow-list), so specify the full list of names to retain defaults alongside `todo`:
 
 ```bash
-kit --include-core-tools bash,read,write,edit,grep,find,ls,subagent,jobs_list,jobs_get,jobs_cancel,jobs_wait,codemode,todo
+kit --include-core-tools shell,read,write,edit,grep,find,ls,subagent,jobs_list,jobs_get,jobs_cancel,jobs_wait,codemode,todo
 ```
 
 `DisableCoreTools: true` is the chat-only shortcut for an empty core set.
