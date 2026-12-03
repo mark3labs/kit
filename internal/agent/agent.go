@@ -371,6 +371,15 @@ type Agent struct {
 	extraTools       []fantasy.AgentTool
 	toolWrapper      func([]fantasy.AgentTool) []fantasy.AgentTool // stored for SetModel rebuild
 
+	// builtinCoreNames holds the names of the built-in core tools that this
+	// agent built from its CoreToolList. It is empty when the caller supplied
+	// the core set (AgentConfig.CoreTools): those tools can be user tools, and
+	// a subagent gets the tools of its parent that way. warnedCollisions holds
+	// the extra tool names that newCoreToolCollisions has reported. toolsMu
+	// guards warnedCollisions; builtinCoreNames does not change after NewAgent.
+	builtinCoreNames map[string]struct{}
+	warnedCollisions map[string]struct{}
+
 	// currentModel is the active model string, read by the image gate on
 	// every tool result. See image_gate.go.
 	currentModel *activeModel
@@ -484,6 +493,7 @@ func NewAgent(ctx context.Context, agentConfig *AgentConfig) (*Agent, error) {
 	// Use caller-provided tools if set, otherwise default to core tools
 	// listed in CoreToolList.
 	var coreTools []fantasy.AgentTool
+	var builtinCoreNames map[string]struct{}
 	if len(agentConfig.CoreToolList) == 0 && len(agentConfig.CoreTools) == 0 {
 		// Explicitly zero tools - chat-only mode
 		coreTools = nil
@@ -517,10 +527,11 @@ func NewAgent(ctx context.Context, agentConfig *AgentConfig) (*Agent, error) {
 		}
 		toolOpts = append(toolOpts, agentConfig.CoreToolOptions...)
 		coreTools = core.ListedTools(agentConfig.CoreToolList, toolOpts...)
+		builtinCoreNames = make(map[string]struct{}, len(coreTools))
+		for _, t := range coreTools {
+			builtinCoreNames[t.Info().Name] = struct{}{}
+		}
 	}
-
-	// Warn if any user-provided extra tools collide with enabled built-in core tools.
-	warnCoreToolCollisions(coreTools, agentConfig.ExtraTools)
 
 	// Build the initial tool list: core tools + extension tools (no MCP yet).
 	allTools := make([]fantasy.AgentTool, len(coreTools))
@@ -574,6 +585,7 @@ func NewAgent(ctx context.Context, agentConfig *AgentConfig) (*Agent, error) {
 		providerType:        providerType,
 		streamingEnabled:    agentConfig.StreamingEnabled,
 		coreTools:           coreTools,
+		builtinCoreNames:    builtinCoreNames,
 		extraTools:          agentConfig.ExtraTools,
 		toolWrapper:         agentConfig.ToolWrapper,
 		currentModel:        currentModel,
@@ -587,6 +599,9 @@ func NewAgent(ctx context.Context, agentConfig *AgentConfig) (*Agent, error) {
 		tokenStoreFactory:   agentConfig.TokenStoreFactory,
 		mcpTaskConfig:       agentConfig.MCPTaskConfig,
 	}
+
+	// No other goroutine has the agent yet, so toolsMu is not necessary here.
+	warnHiddenTools(a.newCoreToolCollisions(agentConfig.ExtraTools))
 
 	// A tool set observer (code mode) needs the composed tool set, which
 	// only exists once the Agent does, and may hide tools from the model.
@@ -1245,42 +1260,47 @@ func (a *Agent) GetTools() []fantasy.AgentTool {
 	return dedupeToolsByName(selected)
 }
 
-// warnCoreToolCollisions logs a warning when extra tools (extensions, ExtraTools,
-// AddTools) collide with an enabled built-in core tool. When names collide,
-// Kit keeps the core tool and ignores the extra tool; to use the custom tool,
-// the user must disable the core tool, for example with --exclude-core-tools <name>.
-func warnCoreToolCollisions(coreTools, extraTools []fantasy.AgentTool) {
-	if len(extraTools) == 0 || len(coreTools) == 0 {
-		return
+// newCoreToolCollisions returns the names of the extra tools (extension
+// tools, ExtraTools, AddTools) that an enabled built-in core tool hides. Core
+// tools come first in the tool set and dedupeToolsByName keeps the first tool
+// of each name, so such an extra tool is dropped. The comparison uses the
+// names as written, as dedupeToolsByName does.
+//
+// Each name is returned one time in the life of the agent. An agent that got
+// its core set from the caller returns none: no built-in core tool is known
+// to be on there, and the tools of a parent arrive again as extra tools when a
+// subagent loads the extensions. The caller must hold toolsMu for writing.
+func (a *Agent) newCoreToolCollisions(extraTools []fantasy.AgentTool) []string {
+	if len(a.builtinCoreNames) == 0 {
+		return nil
 	}
-	builtInCore := make(map[string]struct{})
-	for _, name := range core.ListAllCoreToolNames() {
-		builtInCore[core.NormalizeCoreToolName(name)] = struct{}{}
-	}
-
-	enabledCore := make(map[string]struct{})
-	for _, t := range coreTools {
-		if t == nil {
-			continue
-		}
-		name := core.NormalizeCoreToolName(t.Info().Name)
-		if _, isBuiltIn := builtInCore[name]; isBuiltIn {
-			enabledCore[name] = struct{}{}
-		}
-	}
-
-	warned := make(map[string]struct{})
+	var names []string
 	for _, t := range extraTools {
 		if t == nil {
 			continue
 		}
-		name := core.NormalizeCoreToolName(t.Info().Name)
-		if _, isEnabledCore := enabledCore[name]; isEnabledCore {
-			if _, alreadyWarned := warned[name]; !alreadyWarned {
-				warned[name] = struct{}{}
-				log.Warn(fmt.Sprintf("tool %q collides with an enabled built-in core tool and will be ignored; to use the custom tool, disable the core tool, for example with --exclude-core-tools %s", t.Info().Name, t.Info().Name))
-			}
+		name := t.Info().Name
+		if _, enabled := a.builtinCoreNames[name]; !enabled {
+			continue
 		}
+		if _, reported := a.warnedCollisions[name]; reported {
+			continue
+		}
+		if a.warnedCollisions == nil {
+			a.warnedCollisions = make(map[string]struct{})
+		}
+		a.warnedCollisions[name] = struct{}{}
+		names = append(names, name)
+	}
+	return names
+}
+
+// warnHiddenTools logs one warning for each name from newCoreToolCollisions.
+func warnHiddenTools(names []string) {
+	for _, name := range names {
+		log.Warn("Tool ignored: an enabled built-in core tool has the same name. "+
+			"To use this tool, disable the core tool, for example with --exclude-core-tools "+name,
+			"tool", name)
 	}
 }
 
@@ -1348,9 +1368,10 @@ func (a *Agent) GetExtraTools() []fantasy.AgentTool {
 // can't race other fantasyAgent rebuilds (SetSystemPrompt, SetModel, MCP).
 func (a *Agent) SetExtraTools(extraTools []fantasy.AgentTool) {
 	a.toolsMu.Lock()
-	warnCoreToolCollisions(a.coreTools, extraTools)
+	hidden := a.newCoreToolCollisions(extraTools)
 	a.extraTools = append([]fantasy.AgentTool(nil), extraTools...)
 	a.toolsMu.Unlock()
+	warnHiddenTools(hidden)
 
 	a.promptMu.Lock()
 	defer a.promptMu.Unlock()
