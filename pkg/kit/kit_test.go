@@ -534,9 +534,9 @@ func TestCoreToolList(t *testing.T) {
 		defer func() { _ = host.Close() }()
 
 		tools := host.GetToolNames()
-		if len(tools) != len(kit.ListAllCoreToolNames()) {
-			t.Errorf("Expected %d tool when DisableCoreTools is true, got %d: %v",
-				len(kit.ListAllCoreToolNames()), len(tools), tools)
+		if len(tools) != len(kit.DefaultCoreToolNames()) {
+			t.Errorf("Expected %d tools when CoreToolList is empty, got %d: %v",
+				len(kit.DefaultCoreToolNames()), len(tools), tools)
 		}
 	})
 	t.Run("Test ToolList populated with two valid and one invalid tool name", func(t *testing.T) {
