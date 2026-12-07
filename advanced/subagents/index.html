@@ -6,7 +6,7 @@
 <title>Subagents | Kit</title>
 <meta name="description" content="Multi-agent orchestration with Kit subagents.">
 <link rel="stylesheet" href="/assets/index-D6d1s1_d.css">
-<script type="module" src="/assets/index-DcOKsfcY.js"></script>
+<script type="module" src="/assets/index-Co4TtHk-.js"></script>
 <link rel="canonical" href="https://go-kit.dev/advanced/subagents" />
 <meta name="theme-color" content="#e03030" />
 <meta property="og:type" content="article" />
@@ -67,6 +67,7 @@ subagent(
     task: "Analyze the test files and summarize coverage",
     agent: "explore",                                  // optional named agent
     model: "anthropic/claude-haiku-latest",   // optional
+    thinking_level: "low",                             // optional, see below
     system_prompt: "You are a test analysis expert.",  // optional
     timeout_seconds: 300,                              // optional, max 1800
     session_id: "..."                                  // optional, resume a previous subagent
@@ -74,6 +75,28 @@ subagent(
 ```
 
 Subagents run as separate in-process Kit instances and inherit the parent's active tools; named-agent presets and tool allowlists can narrow that set further. They can run in parallel.
+
+### Thinking level
+
+A subagent inherits the thinking level of its parent. Thinking levels are model-specific, so the model of a subagent does not always support the level of the parent. Kit resolves the level against the subagent's model:
+
+| Level | Result |
+|-------|--------|
+| Inherited, and the model supports it | The subagent uses the inherited level |
+| Inherited, and the model does not support it | The subagent uses the level that the configuration gives to its model (`modelSettings`, or the `params` of a custom model). If there is none, it asks for no reasoning effort (`off`) |
+| Set with `thinking_level`, and the model supports it | The subagent uses that level |
+| Set with `thinking_level`, and the model does not support it | The call fails before the subagent starts. The error lists the supported levels |
+
+Kit does not change an unsupported inherited level to the nearest level, because a higher level costs more and takes longer. Foreground subagents, background subagents and resumed sessions use the same rules. A resumed session resolves the level again on each call.
+
+The tool result gives the model and the thinking level that the subagent used, also when the run failed or was killed. It also says when the subagent replaced an inherited level:
+
+```
+Subagent completed successfully in 12s. (tokens: 1840 in / 212 out)
+model: openrouter/deepseek/deepseek-v4.1-flash
+thinking_level: off (the model does not support the inherited level "medium")
+subagent_session_id: abc123...
+```
 
 ### Spawning limits and nested subagents
 
@@ -129,6 +152,8 @@ In the TUI, run `/kill-subagent` (alias `/ks`) while subagents run. A picker sho
 Subagent was killed by the user after 28s. It did not complete its task. Do not start it again unless the user asks you to.
 ```
 
+After this text, the result has the `model:` line of the subagent and, if the subagent had started, its `thinking_level:` line (see [Thinking level](#thinking-level)).
+
 The parent turn continues. Esc closes the picker and does not cancel the turn. The picker lists all in-process subagents, including subagents that extensions start with `SpawnSubagent`.
 
 ## Session linking and resuming
@@ -143,6 +168,8 @@ Passing a previous run's `subagent_session_id` back via the `session_id` paramet
 ```
 subagent(task: "Research how session persistence works")
 → Subagent completed successfully in 12s.
+  model: anthropic/claude-haiku-latest
+  thinking_level: low
   subagent_session_id: abc123...
 
   Result:
@@ -346,6 +373,19 @@ followUp, err := host.Subagent(ctx, kit.SubagentConfig{
     Prompt:    "Now check how it handles errors",
     SessionID: first.SessionID, // resume the same child session
 })
+```
+
+Set `ThinkingLevel` to give the subagent its own reasoning level. When it is empty, the subagent inherits the parent's level, with the [rules of the `subagent` tool](#thinking-level). The result reports what the subagent used:
+
+```go
+result, err := host.Subagent(ctx, kit.SubagentConfig{
+    Prompt:        "Summarize the changes in this PR",
+    Model:         "openrouter/deepseek/deepseek-v4.1-flash",
+    ThinkingLevel: "low", // an unsupported level is an error
+})
+// result.Model                    — resolved "provider/model"
+// result.ThinkingLevel            — level that the subagent used
+// result.UnsupportedThinkingLevel — parent level that the model does not support, if it was replaced
 ```
 
 New child sessions automatically record the parent's session ID in their header when the parent is session-backed (see [Session linking and resuming](#session-linking-and-resuming)); set `ParentSessionID` to override the recorded link.

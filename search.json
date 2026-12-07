@@ -74,6 +74,7 @@
       "headings": [
         "Subprocess pattern",
         "Built-in subagent tool",
+        "Thinking level",
         "Spawning limits and nested subagents",
         "Subagent status bar",
         "Inspecting subagent conversations",
@@ -91,7 +92,7 @@
         "Real-time subagent events"
       ],
       "tags": [],
-      "wordCount": 3278
+      "wordCount": 3646
     },
     {
       "id": "advanced/testing",
