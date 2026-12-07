@@ -2495,11 +2495,17 @@ func inheritProviderConfig(child *Options, v *viper.Viper) {
 // and so does a model from a provider factory, which validates its own
 // models. Provider creation in the child stays the authority.
 func (m *Kit) checkSubagentThinkingLevel(model, level string) error {
-	if level == "" || m.hasInstanceProvider(model) {
+	if level == "" {
 		return nil
 	}
 	provider, modelName, err := ParseModelString(model)
 	if err != nil {
+		return nil
+	}
+	// The same lookup as provider creation: a factory on the instance, then
+	// a process-wide one. hasInstanceProvider is not sufficient here, because
+	// it does not see a process-wide factory when the instance has none.
+	if models.HasProviderFactory(&models.ProviderConfig{ProviderFactories: m.providers}, provider) {
 		return nil
 	}
 	if IsThinkingLevelSupported(provider, modelName, level) {

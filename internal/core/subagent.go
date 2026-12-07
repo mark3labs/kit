@@ -290,8 +290,8 @@ func executeSubagent(ctx context.Context, call fantasy.ToolCall) (fantasy.ToolRe
 		// that it does not treat this as a failure to retry.
 		return fantasy.NewTextErrorResponse(fmt.Sprintf(
 			"Subagent was killed by the user after %ds. It did not complete its task. "+
-				"Do not start it again unless the user asks you to.",
-			int(result.Elapsed.Seconds()))), nil
+				"Do not start it again unless the user asks you to.%s",
+			int(result.Elapsed.Seconds()), subagentSettingsReport(result))), nil
 	}
 	if result == nil {
 		if err != nil {

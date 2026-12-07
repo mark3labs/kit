@@ -208,9 +208,14 @@ type ProviderConfig struct {
 	ThinkingLevel    ThinkingLevel
 	// ThinkingLevelInherited marks a level that was not selected for this
 	// model: a restored preference, the carryover of a model switch, or the
-	// level of a subagent's parent. If the model or its adapter cannot take
-	// such a level, CreateProvider uses the model's configured default, or
-	// omits the effort when there is none.
+	// level of a subagent's parent. If the model or its adapter rejects such
+	// a level, CreateProvider uses the model's configured default, or omits
+	// the effort when there is none.
+	//
+	// A model switch does more before it gets here: when the catalog does
+	// not list the level for the new model, the caller moves it to the
+	// nearest supported level first. For a switch, this fallback thus
+	// applies only when the adapter rejects the level after that step.
 	ThinkingLevelInherited bool
 	DisableCaching         bool // Opt-out: set to true to disable automatic prompt caching
 

@@ -64,7 +64,7 @@ A subagent inherits the thinking level of its parent. Thinking levels are model-
 
 Kit does not change an unsupported inherited level to the nearest level, because a higher level costs more and takes longer. Foreground subagents, background subagents and resumed sessions use the same rules. A resumed session resolves the level again on each call.
 
-The tool result gives the model and the thinking level that the subagent used. It also says when the subagent replaced an inherited level:
+The tool result gives the model and the thinking level that the subagent used, also when the run failed or was killed. It also says when the subagent replaced an inherited level:
 
 ```
 Subagent completed successfully in 12s. (tokens: 1840 in / 212 out)
@@ -126,6 +126,8 @@ In the TUI, run `/kill-subagent` (alias `/ks`) while subagents run. A picker sho
 ```
 Subagent was killed by the user after 28s. It did not complete its task. Do not start it again unless the user asks you to.
 ```
+
+After this text, the result has the `model:` line of the subagent and, if the subagent had started, its `thinking_level:` line (see [Thinking level](#thinking-level)).
 
 The parent turn continues. Esc closes the picker and does not cancel the turn. The picker lists all in-process subagents, including subagents that extensions start with `SpawnSubagent`.
 

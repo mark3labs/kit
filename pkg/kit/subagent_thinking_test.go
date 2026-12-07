@@ -209,6 +209,55 @@ func TestSubagent_ExplicitThinkingLevelUnsupported(t *testing.T) {
 	}
 }
 
+// TestSubagent_ExplicitThinkingLevelLeftToProviderFactory checks that the
+// early check of an explicit level leaves a model from a provider factory to
+// that factory, as provider creation does. This must hold for a factory on
+// the instance and for a process-wide one, also when the model catalog has an
+// entry with the same name that does not list the level.
+func TestSubagent_ExplicitThinkingLevelLeftToProviderFactory(t *testing.T) {
+	for _, scope := range []string{"instance", "process-wide"} {
+		t.Run(scope, func(t *testing.T) {
+			server := newEffortServer(t)
+			rec := &recordingFactory{}
+			opts := &Options{
+				Model: "custom/parent", Quiet: true, NoSession: true, NoExtensions: true,
+				NoSkills: true, NoContextFiles: true, DisableCoreTools: true, SkipConfig: true,
+			}
+			if scope == "instance" {
+				opts.Providers = map[string]ProviderFactory{"custom": rec.factory("custom")}
+			} else {
+				if err := RegisterProvider("custom", rec.factory("custom")); err != nil {
+					t.Fatalf("RegisterProvider: %v", err)
+				}
+				t.Cleanup(func() { UnregisterProvider("custom") })
+			}
+			parent, err := New(context.Background(), opts)
+			if err != nil {
+				t.Fatalf("kit.New: %v", err)
+			}
+			t.Cleanup(func() { _ = parent.Close() })
+
+			// The catalog entry custom/no-medium does not list "medium".
+			res, err := parent.Subagent(t.Context(), SubagentConfig{
+				Prompt: "Confirm that you are ready.", Model: "custom/no-medium", ThinkingLevel: "medium",
+				Tools: []Tool{}, NoSession: true,
+			})
+			if err != nil {
+				t.Fatalf("Subagent: %v", err)
+			}
+			if !strings.Contains(res.Response, "reply from no-medium") {
+				t.Errorf("response = %q, want the reply of the factory model", res.Response)
+			}
+			if res.ThinkingLevel != "medium" {
+				t.Errorf("ThinkingLevel = %q, want medium", res.ThinkingLevel)
+			}
+			if _, called := server.lastEffort("no-medium"); called {
+				t.Error("the catalog endpoint got a request for a model that the factory serves")
+			}
+		})
+	}
+}
+
 // TestSubagent_ResumeResolvesThinkingLevelAgain checks that a resumed
 // subagent session gets the same resolution as a new one, each time from the
 // level that the parent has at that moment.
@@ -279,10 +328,12 @@ func TestSubagent_FailedRunReportsModel(t *testing.T) {
 	}
 	defer release()
 
-	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-	defer cancel()
-	res, err := parent.Subagent(ctx, SubagentConfig{
+	// The subagent's own timeout bounds the wait for the slot. A deadline on
+	// the caller's context does not: Subagent replaces a context that is
+	// already done on entry, and then waits for its default five minutes.
+	res, err := parent.Subagent(t.Context(), SubagentConfig{
 		Prompt: "Confirm that you are ready.", Model: "custom/no-medium", Tools: []Tool{}, NoSession: true,
+		Timeout: 50 * time.Millisecond,
 	})
 	if err == nil {
 		t.Fatal("Subagent started without a free slot")
