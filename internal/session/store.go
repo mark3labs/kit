@@ -164,9 +164,14 @@ func sessionInfos(paths []string) []SessionInfo {
 		if info == nil {
 			continue
 		}
-		// Clean up and skip empty sessions (no messages).
+		// Clean up and skip empty sessions (no messages), unless the session
+		// is currently open/locked (for example, a newly created ACP session
+		// before its first prompt).
 		if info.MessageCount == 0 {
-			_ = os.Remove(paths[i])
+			if !isSessionLocked(paths[i]) {
+				_ = os.Remove(paths[i])
+				_ = os.Remove(paths[i] + ".lock")
+			}
 			continue
 		}
 		sessions = append(sessions, *info)
