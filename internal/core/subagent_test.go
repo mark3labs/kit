@@ -3,6 +3,8 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -249,5 +251,102 @@ func TestSubagentToolDescription_MentionsResume(t *testing.T) {
 	}
 	if _, ok := info.Parameters["session_id"]; !ok {
 		t.Error("tool parameters should include session_id")
+	}
+}
+
+// TestExecuteSubagent_ForwardsThinkingLevel checks that the optional
+// thinking_level argument reaches the spawner, and that a foreground call
+// and a background job give the spawner the same request (issue #290).
+func TestExecuteSubagent_ForwardsThinkingLevel(t *testing.T) {
+	const input = `"task":"check","model":"prov/model","thinking_level":"high"`
+	spawn := func(captured *SubagentSpawnRequest) SubagentSpawnFunc {
+		return func(_ context.Context, req SubagentSpawnRequest) (*SubagentSpawnResult, error) {
+			*captured = req
+			return &SubagentSpawnResult{Response: "ok", Model: req.Model, ThinkingLevel: req.ThinkingLevel}, nil
+		}
+	}
+
+	var foreground SubagentSpawnRequest
+	ctx := WithSubagentSpawner(context.Background(), spawn(&foreground))
+	resp := runJobTool(t, ctx, NewSubagentTool(), "{"+input+"}")
+	if resp.IsError {
+		t.Fatalf("foreground: %s", resp.Content)
+	}
+	if foreground.ThinkingLevel != "high" {
+		t.Errorf("foreground ThinkingLevel = %q, want high", foreground.ThinkingLevel)
+	}
+
+	var background SubagentSpawnRequest
+	s := testJobService(t)
+	ctx = WithSubagentSpawner(WithJobService(context.Background(), s), spawn(&background))
+	job := startedJob(t, runJobTool(t, ctx, NewSubagentTool(), "{"+input+`,"background":true}`))
+	done := waitJob(t, s, job.ID)
+	if background != foreground {
+		t.Errorf("background request = %+v, want the foreground request %+v", background, foreground)
+	}
+	if !strings.Contains(done.Output, "\nmodel: prov/model\nthinking_level: high\n") {
+		t.Errorf("background output does not report the resolved settings:\n%s", done.Output)
+	}
+	if !strings.Contains(resp.Content, "\nmodel: prov/model\nthinking_level: high\n") {
+		t.Errorf("foreground output does not report the resolved settings:\n%s", resp.Content)
+	}
+
+	// Without the argument the spawner inherits the parent's level.
+	var inherited SubagentSpawnRequest
+	ctx = WithSubagentSpawner(context.Background(), spawn(&inherited))
+	if resp := runJobTool(t, ctx, NewSubagentTool(), `{"task":"check"}`); resp.IsError {
+		t.Fatalf("inherited: %s", resp.Content)
+	}
+	if inherited.ThinkingLevel != "" {
+		t.Errorf("ThinkingLevel = %q, want empty for an inherited level", inherited.ThinkingLevel)
+	}
+}
+
+// TestExecuteSubagent_ReportsResolvedSettings checks that the result tells
+// the calling model which model and thinking level the subagent used, and
+// that it says when the subagent replaced an inherited level.
+func TestExecuteSubagent_ReportsResolvedSettings(t *testing.T) {
+	run := func(t *testing.T, result *SubagentSpawnResult, spawnErr error) fantasy.ToolResponse {
+		t.Helper()
+		ctx := WithSubagentSpawner(context.Background(), func(context.Context, SubagentSpawnRequest) (*SubagentSpawnResult, error) {
+			return result, spawnErr
+		})
+		return runJobTool(t, ctx, NewSubagentTool(), `{"task":"check"}`)
+	}
+
+	t.Run("replaced level", func(t *testing.T) {
+		resp := run(t, &SubagentSpawnResult{
+			Response: "ok", SessionID: "sess-1", Model: "prov/model",
+			ThinkingLevel: "off", UnsupportedThinkingLevel: "medium",
+		}, nil)
+		want := "\nmodel: prov/model\nthinking_level: off (the model does not support the inherited level \"medium\")\nsubagent_session_id: sess-1\n\nResult:\nok"
+		if resp.IsError || !strings.Contains(resp.Content, want) {
+			t.Errorf("response = %+v, want it to contain %q", resp, want)
+		}
+	})
+
+	t.Run("failed run", func(t *testing.T) {
+		resp := run(t, &SubagentSpawnResult{Model: "prov/model", ThinkingLevel: "low"}, errors.New("boom"))
+		want := "Subagent failed after 0s.\nmodel: prov/model\nthinking_level: low\n\nError: boom"
+		if !resp.IsError || resp.Content != want {
+			t.Errorf("response = %+v, want %q", resp, want)
+		}
+	})
+
+	t.Run("unknown settings", func(t *testing.T) {
+		resp := run(t, &SubagentSpawnResult{Response: "ok"}, nil)
+		if resp.IsError || strings.Contains(resp.Content, "model:") || strings.Contains(resp.Content, "thinking_level:") {
+			t.Errorf("response must not report settings that the spawner did not give: %+v", resp)
+		}
+	})
+}
+
+func TestSubagentTool_HasThinkingLevelParam(t *testing.T) {
+	info := NewSubagentTool().Info()
+	if _, ok := info.Parameters["thinking_level"]; !ok {
+		t.Error("tool parameters should include thinking_level")
+	}
+	if slices.Contains(info.Required, "thinking_level") {
+		t.Error("thinking_level must be optional")
 	}
 }

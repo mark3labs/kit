@@ -206,8 +206,11 @@ type ProviderConfig struct {
 	MainGPU          *int32
 	TLSSkipVerify    bool
 	ThinkingLevel    ThinkingLevel
-	// ThinkingLevelInherited permits omission for restored preferences or
-	// model-switch carryover that an adapter cannot encode.
+	// ThinkingLevelInherited marks a level that was not selected for this
+	// model: a restored preference, the carryover of a model switch, or the
+	// level of a subagent's parent. If the model or its adapter cannot take
+	// such a level, CreateProvider uses the model's configured default, or
+	// omits the effort when there is none.
 	ThinkingLevelInherited bool
 	DisableCaching         bool // Opt-out: set to true to disable automatic prompt caching
 
@@ -317,15 +320,45 @@ func catalogProviderID(provider string) string {
 func CreateProvider(ctx context.Context, config *ProviderConfig) (*ProviderResult, error) {
 	result, err := createProvider(ctx, config)
 	var unsupported *unsupportedEffortError
-	if err != nil && config.ThinkingLevelInherited && errors.As(err, &unsupported) {
-		config.ThinkingLevel = ThinkingOff
-		config.ThinkingLevelInherited = false
-		if config.ConfigStore != nil {
-			config.ConfigStore.Set("thinking-level", "off")
+	if err == nil || !config.ThinkingLevelInherited || !errors.As(err, &unsupported) {
+		return result, err
+	}
+	// The model cannot take the inherited level. Drop it and give the model
+	// what it gets when no level is set: its configured default, then no
+	// effort at all. There is no step to the nearest level here, because a
+	// higher level costs more and takes longer.
+	config.ThinkingLevelInherited = false
+	rejected := config.ThinkingLevel
+	for _, level := range []ThinkingLevel{configuredThinkingLevel(config), ThinkingOff} {
+		if level == "" || level == rejected {
+			continue
 		}
-		return createProvider(ctx, config)
+		rejected = level
+		config.ThinkingLevel = level
+		if config.ConfigStore != nil {
+			config.ConfigStore.Set("thinking-level", string(level))
+		}
+		result, err = createProvider(ctx, config)
+		if err == nil || !errors.As(err, &unsupported) {
+			break
+		}
 	}
 	return result, err
+}
+
+// configuredThinkingLevel returns the thinking level that the configuration
+// gives to the model of config: a modelSettings entry, then the params of a
+// custom model definition. It returns "" when there is none.
+func configuredThinkingLevel(config *ProviderConfig) ThinkingLevel {
+	provider, modelName, err := ParseModelString(config.ModelString)
+	if err != nil {
+		return ""
+	}
+	info := GetGlobalRegistry().LookupModel(catalogProviderID(provider), modelName)
+	if params := modelLevelParams(config, info); params != nil {
+		return params.ThinkingLevel
+	}
+	return ""
 }
 
 // unsupportedEffortError distinguishes capability failures from auth/network

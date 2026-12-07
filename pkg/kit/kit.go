@@ -1433,6 +1433,10 @@ type Options struct {
 	// (env → config → per-model → "off"). Use [Kit.SetThinkingLevel]
 	// to change at runtime.
 	ThinkingLevel string
+	// thinkingLevelInherited marks ThinkingLevel as the level of a
+	// subagent's parent, not a selection for this model. Kit.Subagent sets
+	// it, so that a model that cannot take the level drops it.
+	thinkingLevelInherited bool
 
 	// Temperature controls sampling randomness (typically 0.0–2.0).
 	// nil = leave provider/per-model default in place. Pointer type
@@ -2391,6 +2395,16 @@ type SubagentConfig struct {
 	// Nil inherits the parent's effective setting.
 	Temperature *float32
 
+	// ThinkingLevel overrides the reasoning effort for the subagent. Values
+	// are model-specific and case-sensitive; see [SupportedThinkingLevels].
+	// A level that the subagent's model does not support is an error.
+	//
+	// Empty inherits the parent's level. If the subagent's model does not
+	// support that level, the subagent uses the level that the configuration
+	// gives to its model, or "off" when there is none. It does not move to
+	// the nearest level. [SubagentResult] reports the level that was used.
+	ThinkingLevel string
+
 	// OnEvent, when set, receives all events from the subagent's event bus.
 	// This enables the parent to stream subagent tool calls, text chunks,
 	// etc. in real time.
@@ -2414,6 +2428,18 @@ type SubagentResult struct {
 	Usage *LLMUsage
 	// Elapsed is the total execution time.
 	Elapsed time.Duration
+	// Model is the resolved "provider/model" string of the subagent. It is
+	// set as soon as the model is known, also when the run fails.
+	Model string
+	// ThinkingLevel is the reasoning level that the subagent used, including
+	// a level from the per-model configuration. "off" means that Kit asked
+	// for no reasoning effort. It is empty when the subagent did not start.
+	ThinkingLevel string
+	// UnsupportedThinkingLevel is the parent's thinking level when the
+	// subagent's model does not support it. The subagent then used
+	// ThinkingLevel in its place. It is empty when the subagent used the
+	// parent's level or an explicit [SubagentConfig].ThinkingLevel.
+	UnsupportedThinkingLevel string
 }
 
 // inheritProviderConfig copies the parent's effective provider/runtime
@@ -2461,6 +2487,26 @@ func inheritProviderConfig(child *Options, v *viper.Viper) {
 		pp := float32(v.GetFloat64("presence-penalty"))
 		child.PresencePenalty = &pp
 	}
+}
+
+// checkSubagentThinkingLevel rejects an explicit thinking level that the
+// subagent's model does not support, before the child is set up. The check
+// uses the model catalog only: a model that the catalog does not know passes,
+// and so does a model from a provider factory, which validates its own
+// models. Provider creation in the child stays the authority.
+func (m *Kit) checkSubagentThinkingLevel(model, level string) error {
+	if level == "" || m.hasInstanceProvider(model) {
+		return nil
+	}
+	provider, modelName, err := ParseModelString(model)
+	if err != nil {
+		return nil
+	}
+	if IsThinkingLevelSupported(provider, modelName, level) {
+		return nil
+	}
+	return fmt.Errorf("subagent model %s does not support thinking level %q; supported: %v",
+		model, level, SupportedThinkingLevels(provider, modelName))
 }
 
 // inheritIsolationOptions copies the parent's context-isolation settings onto
@@ -2675,6 +2721,11 @@ func (m *Kit) Subagent(ctx context.Context, cfg SubagentConfig) (*SubagentResult
 			return nil, fmt.Errorf("invalid subagent model %q: %w", model, err)
 		}
 	}
+	// An explicit thinking level gets the same early check. An inherited
+	// level does not: the child resolves it against its model.
+	if err := m.checkSubagentThinkingLevel(model, cfg.ThinkingLevel); err != nil {
+		return nil, err
+	}
 
 	// Default system prompt.
 	systemPrompt := cfg.SystemPrompt
@@ -2759,6 +2810,15 @@ func (m *Kit) Subagent(ctx context.Context, cfg SubagentConfig) (*SubagentResult
 	if cfg.Temperature != nil {
 		childOpts.Temperature = cfg.Temperature
 	}
+	// The parent's thinking level was selected for the parent's model. Mark
+	// it as inherited, so that a child model that cannot take it uses its
+	// own configured default (or no effort) and does not fail to start. An
+	// explicit per-subagent level stays strict.
+	childOpts.thinkingLevelInherited = true
+	if cfg.ThinkingLevel != "" {
+		childOpts.ThinkingLevel = cfg.ThinkingLevel
+		childOpts.thinkingLevelInherited = false
+	}
 	// Propagate the parent's MCP task configuration so a child subagent
 	// invoking long-running MCP tools observes the same per-server modes,
 	// timeouts, and progress callback as the parent. Without this, child
@@ -2794,6 +2854,15 @@ func (m *Kit) Subagent(ctx context.Context, cfg SubagentConfig) (*SubagentResult
 	}
 	m.subagents.update(runID, func(s *SubagentRun) { s.ParentSessionID = registryParentID })
 
+	// report holds what the caller learns about the child's setup, also when
+	// the run fails: the model, and after New the thinking level.
+	report := SubagentResult{Model: model}
+	failed := func() *SubagentResult {
+		r := report
+		r.Elapsed = time.Since(start)
+		return &r
+	}
+
 	// Acquire concurrency slot (queues if max-subagents or max-nested-subagents is reached).
 	release, err := m.acquireSubagentSlot(ctx)
 	if err != nil {
@@ -2809,9 +2878,9 @@ func (m *Kit) Subagent(ctx context.Context, cfg SubagentConfig) (*SubagentResult
 		}
 		m.subagents.update(runID, func(s *SubagentRun) { s.Status = status; s.Error = finalErr.Error(); s.FinishedAt = time.Now() })
 		if errors.Is(finalErr, ErrSubagentKilled) {
-			return &SubagentResult{Elapsed: time.Since(start)}, finalErr
+			return failed(), finalErr
 		}
-		return &SubagentResult{Elapsed: time.Since(start)}, fmt.Errorf("failed to acquire subagent slot: %w", finalErr)
+		return failed(), fmt.Errorf("failed to acquire subagent slot: %w", finalErr)
 	}
 	defer release()
 	m.subagents.update(runID, func(s *SubagentRun) { s.Status = "running" })
@@ -2830,12 +2899,21 @@ func (m *Kit) Subagent(ctx context.Context, cfg SubagentConfig) (*SubagentResult
 		}
 		m.subagents.update(runID, func(s *SubagentRun) { s.Status = status; s.Error = finalErr.Error(); s.FinishedAt = time.Now() })
 		if errors.Is(finalErr, ErrSubagentKilled) {
-			return &SubagentResult{Elapsed: time.Since(start)}, finalErr
+			return failed(), finalErr
 		}
-		return &SubagentResult{Elapsed: time.Since(start)}, fmt.Errorf("failed to create subagent: %w", finalErr)
+		return failed(), fmt.Errorf("failed to create subagent: %w", finalErr)
 	}
 	defer func() { _ = child.Close() }()
 	m.subagents.update(runID, func(s *SubagentRun) { s.SessionID = child.GetSessionID(); s.Status = "running" })
+	if resolved := child.GetModelString(); resolved != "" {
+		report.Model = resolved
+	}
+	report.ThinkingLevel = child.GetThinkingLevel()
+	if inherited := childOpts.ThinkingLevel; childOpts.thinkingLevelInherited && inherited != "" && inherited != report.ThinkingLevel {
+		// The child's model does not take the parent's level, so the child
+		// replaced it. Tell the caller, so that the change is not silent.
+		report.UnsupportedThinkingLevel = inherited
+	}
 
 	// Link the child session to the parent so delegated work can be traced
 	// from either direction: the parent receives the child's session ID in
@@ -2884,21 +2962,20 @@ func (m *Kit) Subagent(ctx context.Context, cfg SubagentConfig) (*SubagentResult
 			status = "timed_out"
 		}
 		m.subagents.update(runID, func(s *SubagentRun) { s.Status = status; s.Error = finalErr.Error(); s.FinishedAt = time.Now() })
-		return &SubagentResult{Elapsed: elapsed}, finalErr
+		return failed(), finalErr
 	}
 	m.subagents.update(runID, func(s *SubagentRun) { s.Status = "completed"; s.FinishedAt = time.Now() })
 
-	subResult := &SubagentResult{
-		Response:   result.Response,
-		SessionID:  child.GetSessionID(),
-		StopReason: result.StopReason,
-		Elapsed:    elapsed,
-	}
+	subResult := report
+	subResult.Response = result.Response
+	subResult.SessionID = child.GetSessionID()
+	subResult.StopReason = result.StopReason
+	subResult.Elapsed = elapsed
 	if result.TotalUsage != nil {
 		subResult.Usage = result.TotalUsage
 	}
 
-	return subResult, nil
+	return &subResult, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -2988,15 +3065,16 @@ func (m *Kit) generate(ctx context.Context, messages []fantasy.Message) (*agent.
 			onEvent = listeners.emit
 		}
 		result, err := m.Subagent(spawnCtx, SubagentConfig{
-			Prompt:       req.Prompt,
-			Agent:        req.Agent,
-			Model:        req.Model,
-			SystemPrompt: req.SystemPrompt,
-			Timeout:      req.Timeout,
-			SessionID:    req.SessionID,
-			OnEvent:      onEvent,
-			Tools:        m.GetToolsForSubagent(),
-			runID:        req.ToolCallID,
+			Prompt:        req.Prompt,
+			Agent:         req.Agent,
+			Model:         req.Model,
+			SystemPrompt:  req.SystemPrompt,
+			Timeout:       req.Timeout,
+			SessionID:     req.SessionID,
+			ThinkingLevel: req.ThinkingLevel,
+			OnEvent:       onEvent,
+			Tools:         m.GetToolsForSubagent(),
+			runID:         req.ToolCallID,
 		})
 		m.cleanupSubagentListeners(req.ToolCallID)
 		killed := errors.Is(err, ErrSubagentKilled)
@@ -3004,11 +3082,14 @@ func (m *Kit) generate(ctx context.Context, messages []fantasy.Message) (*agent.
 			return &core.SubagentSpawnResult{Error: err, Killed: killed}, err
 		}
 		sr := &core.SubagentSpawnResult{
-			Response:  result.Response,
-			Error:     err,
-			Killed:    killed,
-			SessionID: result.SessionID,
-			Elapsed:   result.Elapsed,
+			Response:                 result.Response,
+			Error:                    err,
+			Killed:                   killed,
+			SessionID:                result.SessionID,
+			Elapsed:                  result.Elapsed,
+			Model:                    result.Model,
+			ThinkingLevel:            result.ThinkingLevel,
+			UnsupportedThinkingLevel: result.UnsupportedThinkingLevel,
 		}
 		if result.Usage != nil {
 			sr.InputTokens = result.Usage.InputTokens
