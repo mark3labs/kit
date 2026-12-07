@@ -166,10 +166,7 @@ func isSessionLocked(path string) bool {
 
 	f, err := os.OpenFile(path+".lock", os.O_RDWR, 0o600)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return false
-		}
-		return true
+		return !os.IsNotExist(err)
 	}
 	defer func() { _ = f.Close() }()
 

@@ -170,7 +170,6 @@ func sessionInfos(paths []string) []SessionInfo {
 		if info.MessageCount == 0 {
 			if !isSessionLocked(paths[i]) {
 				_ = os.Remove(paths[i])
-				_ = os.Remove(paths[i] + ".lock")
 			}
 			continue
 		}
