@@ -131,4 +131,32 @@ func TestExecuteSubagent_KilledTellsParent(t *testing.T) {
 	if !strings.Contains(resp.Content, "Subagent was killed by the user after 3s") {
 		t.Errorf("content = %q, want the kill message", resp.Content)
 	}
+	if strings.Contains(resp.Content, "model:") || strings.Contains(resp.Content, "thinking_level:") {
+		t.Errorf("content = %q, must not report settings that the spawner did not give", resp.Content)
+	}
+}
+
+// TestExecuteSubagent_KilledReportsResolvedSettings checks that a killed run
+// keeps the report of the model and thinking level, as other failed runs do,
+// and that the instruction not to start the subagent again comes first.
+func TestExecuteSubagent_KilledReportsResolvedSettings(t *testing.T) {
+	spawner := SubagentSpawnFunc(func(ctx context.Context, req SubagentSpawnRequest) (*SubagentSpawnResult, error) {
+		err := errors.New("subagent killed by the user")
+		return &SubagentSpawnResult{
+			Error: err, Killed: true, Elapsed: 3 * time.Second,
+			Model: "prov/model", ThinkingLevel: "off", UnsupportedThinkingLevel: "medium",
+		}, err
+	})
+	ctx := WithSubagentSpawner(context.Background(), spawner)
+
+	resp, err := executeSubagent(ctx, fantasy.ToolCall{ID: "tc1", Input: `{"task":"t"}`})
+	if err != nil {
+		t.Fatalf("executeSubagent failed: %v", err)
+	}
+	want := "Subagent was killed by the user after 3s. It did not complete its task. " +
+		"Do not start it again unless the user asks you to." +
+		"\nmodel: prov/model\nthinking_level: off (the model does not support the inherited level \"medium\")"
+	if !resp.IsError || resp.Content != want {
+		t.Errorf("response = %+v, want %q", resp, want)
+	}
 }

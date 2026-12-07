@@ -81,3 +81,65 @@ func TestInheritedUnsupportedEffortFallsBack(t *testing.T) {
 		})
 	}
 }
+
+// TestInheritedUnsupportedEffortUsesConfiguredDefault checks the order of the
+// inherited fallback: the level that the configuration gives to the model,
+// then no effort. It does not step to a near level (issue #290).
+func TestInheritedUnsupportedEffortUsesConfiguredDefault(t *testing.T) {
+	old := GetGlobalRegistry()
+	defer globalRegistry.Store(old)
+	graded := func(params *GenerationParams, levels ...string) ModelInfo {
+		return ModelInfo{Reasoning: true, ReasoningIsGraded: true, ReasoningLevels: levels, Params: params}
+	}
+	globalRegistry.Store(&ModelsRegistry{providers: map[string]ProviderInfo{"fixture": {ID: "fixture", Wire: "google", Models: map[string]ModelInfo{
+		"plain":         graded(nil, "low", "high"),
+		"own-default":   graded(&GenerationParams{ThinkingLevel: "low"}, "low", "high"),
+		"wrong-default": graded(&GenerationParams{ThinkingLevel: "medium"}, "low", "high"),
+	}}}})
+
+	for _, tc := range []struct {
+		name, model, level, settings string
+		inherited                    bool
+		want                         ThinkingLevel // "" means that creation fails
+	}{
+		{name: "no default omits the effort", model: "plain", level: "medium", inherited: true, want: ThinkingOff},
+		{name: "model settings default", model: "plain", level: "medium", settings: "high", inherited: true, want: "high"},
+		{name: "custom model default", model: "own-default", level: "medium", inherited: true, want: "low"},
+		{name: "model settings come before the custom model default", model: "own-default", level: "medium", settings: "high", inherited: true, want: "high"},
+		{name: "unsupported default omits the effort", model: "wrong-default", level: "xhigh", inherited: true, want: ThinkingOff},
+		{name: "default equal to the inherited level", model: "wrong-default", level: "medium", inherited: true, want: ThinkingOff},
+		{name: "supported inherited level stays", model: "own-default", level: "high", inherited: true, want: "high"},
+		{name: "explicit level stays strict", model: "own-default", level: "medium"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := viper.New()
+			store.Set("thinking-level", tc.level)
+			if tc.settings != "" {
+				store.Set("modelSettings", map[string]any{"fixture/" + tc.model: map[string]any{"thinkingLevel": tc.settings}})
+			}
+			cfg := &ProviderConfig{
+				ModelString: "fixture/" + tc.model, ProviderURL: "http://127.0.0.1:1", ProviderAPIKey: "fixture",
+				ThinkingLevel: ThinkingLevel(tc.level), ThinkingLevelInherited: tc.inherited, ConfigStore: store,
+			}
+			_, err := CreateProvider(context.Background(), cfg)
+			if tc.want == "" {
+				if err == nil {
+					t.Fatalf("explicit unsupported level accepted: %+v", cfg)
+				}
+				if got := store.GetString("thinking-level"); got != tc.level {
+					t.Errorf("a rejected explicit level changed the store to %q", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.ThinkingLevel != tc.want {
+				t.Errorf("level = %q, want %q", cfg.ThinkingLevel, tc.want)
+			}
+			if got := store.GetString("thinking-level"); got != string(tc.want) {
+				t.Errorf("store level = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

@@ -30,6 +30,15 @@ type SubagentSpawnResult struct {
 	// Killed is true when the user stopped the run (for example with
 	// /kill-subagent) before it completed.
 	Killed bool
+	// Model is the resolved "provider/model" string of the subagent. Empty
+	// means that the spawner does not know it.
+	Model string
+	// ThinkingLevel is the thinking level that the subagent used. Empty
+	// means that the subagent did not start.
+	ThinkingLevel string
+	// UnsupportedThinkingLevel is the inherited thinking level, when the
+	// subagent's model does not support it and ThinkingLevel replaced it.
+	UnsupportedThinkingLevel string
 }
 
 // SubagentSpawnRequest carries the parameters of an in-process subagent
@@ -54,6 +63,9 @@ type SubagentSpawnRequest struct {
 	// subagent_session_id returned by a previous run) instead of starting
 	// fresh, so follow-up tasks reuse the subagent's accumulated context.
 	SessionID string
+	// ThinkingLevel optionally overrides the thinking level. Empty means
+	// that the subagent inherits the level of its parent.
+	ThinkingLevel string
 }
 
 // SubagentSpawnFunc is a callback that spawns an in-process subagent. The
@@ -86,6 +98,7 @@ type subagentArgs struct {
 	Task           string `json:"task"`
 	Agent          string `json:"agent,omitempty"`
 	Model          string `json:"model,omitempty"`
+	ThinkingLevel  string `json:"thinking_level,omitempty"`
 	SystemPrompt   string `json:"system_prompt,omitempty"`
 	TimeoutSeconds int    `json:"timeout_seconds,omitempty"`
 	SessionID      string `json:"session_id,omitempty"`
@@ -166,6 +179,10 @@ func NewSubagentTool(opts ...ToolOption) fantasy.AgentTool {
 				"model": map[string]any{
 					"type":        "string",
 					"description": "Optional model override. Empty string uses the current model.",
+				},
+				"thinking_level": map[string]any{
+					"type":        "string",
+					"description": "Optional thinking level (reasoning effort) for the subagent, for example off, low, medium or high. Values are model-specific: an unsupported value is rejected with the list of supported values. Empty inherits the current level; if the subagent's model does not support it, the subagent uses its model's configured default or no reasoning effort, and the result says so.",
 				},
 				"system_prompt": map[string]any{
 					"type":        "string",
@@ -259,21 +276,22 @@ func executeSubagent(ctx context.Context, call fantasy.ToolCall) (fantasy.ToolRe
 
 	// Spawn in-process subagent.
 	result, err := spawner(spawnCtx, SubagentSpawnRequest{
-		ToolCallID:   call.ID,
-		Prompt:       args.Task,
-		Agent:        args.Agent,
-		Model:        args.Model,
-		SystemPrompt: args.SystemPrompt,
-		Timeout:      timeout,
-		SessionID:    args.SessionID,
+		ToolCallID:    call.ID,
+		Prompt:        args.Task,
+		Agent:         args.Agent,
+		Model:         args.Model,
+		SystemPrompt:  args.SystemPrompt,
+		Timeout:       timeout,
+		SessionID:     args.SessionID,
+		ThinkingLevel: args.ThinkingLevel,
 	})
 	if result != nil && result.Killed {
 		// The user stopped the subagent on purpose. Tell the LLM clearly so
 		// that it does not treat this as a failure to retry.
 		return fantasy.NewTextErrorResponse(fmt.Sprintf(
 			"Subagent was killed by the user after %ds. It did not complete its task. "+
-				"Do not start it again unless the user asks you to.",
-			int(result.Elapsed.Seconds()))), nil
+				"Do not start it again unless the user asks you to.%s",
+			int(result.Elapsed.Seconds()), subagentSettingsReport(result))), nil
 	}
 	if result == nil {
 		if err != nil {
@@ -286,8 +304,8 @@ func executeSubagent(ctx context.Context, call fantasy.ToolCall) (fantasy.ToolRe
 		if spawnErr == nil {
 			spawnErr = result.Error
 		}
-		response := fmt.Sprintf("Subagent failed after %ds.\n\nError: %v",
-			int(result.Elapsed.Seconds()), spawnErr)
+		response := fmt.Sprintf("Subagent failed after %ds.%s\n\nError: %v",
+			int(result.Elapsed.Seconds()), subagentSettingsReport(result), spawnErr)
 		if result.Response != "" {
 			response += fmt.Sprintf("\n\nPartial output:\n%s", truncateResponse(result.Response, 8000))
 		}
@@ -299,6 +317,7 @@ func executeSubagent(ctx context.Context, call fantasy.ToolCall) (fantasy.ToolRe
 	if result.InputTokens > 0 || result.OutputTokens > 0 {
 		response += fmt.Sprintf(" (tokens: %d in / %d out)", result.InputTokens, result.OutputTokens)
 	}
+	response += subagentSettingsReport(result)
 	// Client metadata is not sent to the model. Include the resumable ID in
 	// the text too, so it remains available in saved conversation history.
 	if result.SessionID != "" {
@@ -316,6 +335,25 @@ func executeSubagent(ctx context.Context, call fantasy.ToolCall) (fantasy.ToolRe
 	}
 
 	return resp, nil
+}
+
+// subagentSettingsReport returns the lines of a tool result that give the
+// model and the thinking level that the subagent resolved, each with a
+// leading newline. It says when the subagent replaced an inherited thinking
+// level, so that the caller sees the change. It returns "" when the spawner
+// reported none of them.
+func subagentSettingsReport(result *SubagentSpawnResult) string {
+	var b strings.Builder
+	if result.Model != "" {
+		fmt.Fprintf(&b, "\nmodel: %s", result.Model)
+	}
+	if result.ThinkingLevel != "" {
+		fmt.Fprintf(&b, "\nthinking_level: %s", result.ThinkingLevel)
+		if result.UnsupportedThinkingLevel != "" {
+			fmt.Fprintf(&b, " (the model does not support the inherited level %q)", result.UnsupportedThinkingLevel)
+		}
+	}
+	return b.String()
 }
 
 // ---------------------------------------------------------------------------
