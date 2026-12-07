@@ -156,11 +156,13 @@ func (tm *TreeManager) reserveRewrite() (func(), error) {
 func isSessionLocked(path string) bool {
 	clean := filepath.Clean(path)
 
+	// Hold lockTable across the probe so an in-process opener cannot observe
+	// our transient flock and falsely report another-process contention.
+	// lockFileExclusive is non-blocking, so holding lockTable risks no deadlock.
 	lockTable.Lock()
-	_, inProcess := lockTable.entries[clean]
-	rewriting := lockTable.rewriting[clean]
-	lockTable.Unlock()
-	if inProcess || rewriting {
+	defer lockTable.Unlock()
+
+	if _, inProcess := lockTable.entries[clean]; inProcess || lockTable.rewriting[clean] {
 		return true
 	}
 
