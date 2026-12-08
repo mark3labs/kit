@@ -8,6 +8,8 @@ import (
 	"net"
 	"os"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -93,6 +95,55 @@ func readData(t *testing.T, daemon net.Conn) []byte {
 		t.Fatalf("frame = %#x (%v), want data", frame.Type, err)
 	}
 	return frame.Payload
+}
+
+// dataFrom reads the frames that the host sends, in the background, and
+// returns a function that gives the payloads of the data frames so far. A
+// write of the host waits for a read of the daemon, so a test that must do
+// something else while the host writes uses this.
+func dataFrom(daemon net.Conn) func() []byte {
+	var mu sync.Mutex
+	var data []byte
+	go func() {
+		for {
+			frame, err := ReadFrame(daemon)
+			if err != nil {
+				return // the test closes the connection when it ends
+			}
+			if frame.Type == FrameData {
+				mu.Lock()
+				data = append(data, frame.Payload...)
+				mu.Unlock()
+			}
+		}
+	}()
+	return func() []byte {
+		mu.Lock()
+		defer mu.Unlock()
+		return bytes.Clone(data)
+	}
+}
+
+// awaitData waits until done says that the host sent all that the test waits
+// for, and returns the data.
+func awaitData(t *testing.T, data func() []byte, done func(got []byte) bool) []byte {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		got := data()
+		if done(got) {
+			return got
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the daemon got %q, and the test waits for more", got)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// withoutReports returns output with no OSC 7501 sequences.
+func withoutReports(output []byte) string {
+	return string(osc7501.NewTracker().Filter(nil, output))
 }
 
 // A report says what the child does now. The scrollback is replayed to each
@@ -186,9 +237,10 @@ func TestSessionHostSendsEachReportInOneFrame(t *testing.T) {
 		}
 	}
 
-	// One record, so that the host has something to replay.
-	write(osc7501.Encode(statusWorking) + "start")
-	awaitScrollback(t, h, "start")
+	// One record, so that the host has something to replay. The record does
+	// not come through the PTY: the pump would then have output to send at
+	// the moment when the daemon connects, before the replay or after it.
+	h.status.Feed([]byte(osc7501.Encode(statusWorking)))
 
 	// serve returns when its replay is on the link.
 	served := make(chan struct{})
@@ -254,7 +306,7 @@ func TestSessionHostSendsEachReportInOneFrame(t *testing.T) {
 		t.Fatalf("the daemon learned %+v, the host has %+v", got, want)
 	}
 	awaitScrollback(t, h, "after")
-	if got := string(h.scroll.Bytes()); got != "startbefore  after" {
+	if got := string(h.scroll.Bytes()); got != "before  after" {
 		t.Fatalf("scrollback = %q, want the text with no reports", got)
 	}
 }
@@ -269,35 +321,41 @@ func TestSessionHostDoesNotSendAReportASecondTimeAfterAReplay(t *testing.T) {
 	for i := 1; i < osc7501.MaxRecords; i++ {
 		h.status.Feed([]byte(osc7501.Encode(osc7501.Report{State: osc7501.StateIdle, ID: fmt.Sprintf("job/%d", i)})))
 	}
+	// A daemon is connected.
+	h.mu.Lock()
+	h.sink = newFrameSink(server)
+	h.mu.Unlock()
+	data := dataFrom(daemon)
 
-	// The pump cannot send now: a replay has the link.
-	h.link.mu.Lock()
 	// One record comes and goes, and one more stays: the set is full.
 	x := osc7501.Report{State: osc7501.StateWorking, ID: "x"}
 	y := osc7501.Report{State: osc7501.StateWorking, ID: "y"}
 	output := "one " + osc7501.Encode(x) + osc7501.Encode(osc7501.Report{State: osc7501.StateClear, ID: "x"}) + osc7501.Encode(y) + " two"
-	if _, err := tty.Write([]byte(output)); err != nil {
-		t.Fatalf("write child output: %v", err)
-	}
-	awaitScrollback(t, h, " two")
 
-	// A daemon connects, and its replay goes first.
-	h.mu.Lock()
-	h.sink = newFrameSink(server)
-	h.mu.Unlock()
-	go func() {
+	// The pump cannot send now: a replay has the link.
+	func() {
+		h.link.mu.Lock()
+		defer h.link.mu.Unlock()
+		if _, err := tty.Write([]byte(output)); err != nil {
+			t.Fatalf("write child output: %v", err)
+		}
+		// The pump has read output and waits for the link. A PTY can give
+		// the output in more than one read. The pump then has the first
+		// part only, and the rest comes after the replay as it is: the
+		// daemon has the same records at the end in the two cases.
+		deadline := time.Now().Add(5 * time.Second)
+		for len(h.scroll.Bytes()) == 0 {
+			if time.Now().After(deadline) {
+				t.Fatal("the pump did not read the output of the child")
+			}
+			time.Sleep(time.Millisecond)
+		}
 		h.link.writeReplayLocked(h.status, h.sendData)
-		h.link.mu.Unlock()
 	}()
 
-	parts, _ := h.status.Replay(chunkSize)
-	want := string(bytes.Join(parts, nil)) + "one  two"
-	var got []byte
-	for len(got) < len(want) {
-		got = append(got, readData(t, daemon)...)
-	}
-	if string(got) != want {
-		t.Fatalf("the daemon got %q, want the replay and the output with no reports", got)
+	got := awaitData(t, data, func(got []byte) bool { return strings.HasSuffix(withoutReports(got), " two") })
+	if text := withoutReports(got); text != "one  two" {
+		t.Fatalf("the daemon got the text %q, want the output of the child one time", text)
 	}
 	learned := osc7501.NewTracker()
 	learned.Feed(got)
@@ -306,5 +364,65 @@ func TestSessionHostDoesNotSendAReportASecondTimeAfterAReplay(t *testing.T) {
 	}
 	if len(learned.Records()) != osc7501.MaxRecords {
 		t.Fatalf("the daemon has %d records, want a full set", len(learned.Records()))
+	}
+}
+
+// The scrollback has no reports, but it can have a full reset of the terminal
+// from some time ago. A client that attaches gets the scrollback, and the
+// daemon and the terminal read the reset as one that comes now: they remove
+// their records. The child does not report again while it waits for an
+// answer. So the host gives the records again after such a scrollback.
+func TestSessionHostGivesTheRecordsAgainAfterAScrollbackWithAFullReset(t *testing.T) {
+	h, tty, daemon, server := ptySessionHost(t)
+	write := func(output string) {
+		t.Helper()
+		if _, err := tty.Write([]byte(output)); err != nil {
+			t.Fatalf("write child output: %v", err)
+		}
+	}
+	blocked := osc7501.Encode(statusBlocked)
+	replay := osc7501.ClearAll + blocked
+	write("first screen" + blocked + "question")
+	awaitScrollback(t, h, "question")
+
+	// A daemon connects and learns the records. learned gets all that the
+	// daemon gets, in order.
+	data := dataFrom(daemon)
+	go h.serve(t.Context(), server)
+	learned := osc7501.NewTracker()
+	seen := 0
+	learn := func(done func(got []byte) bool) []byte {
+		t.Helper()
+		got := awaitData(t, data, func(all []byte) bool { return done(all[seen:]) })[seen:]
+		learned.Feed(got)
+		seen += len(got)
+		return got
+	}
+	learn(func(got []byte) bool { return string(got) == replay })
+
+	// A client attaches, and the daemon asks for the screen. This
+	// scrollback has no reset, so the records do not follow it: the
+	// terminal of each client would get them again for nothing. redraw
+	// returns when the daemon has all of its frames. The size is not
+	// known, as for a client that did not give one: the host then does not
+	// change the size of the PTY some time later, when the test has closed
+	// it.
+	h.redraw(0, 0)
+	if got := learn(func(got []byte) bool { return bytes.HasSuffix(got, []byte("question")) }); string(got) != "first screenquestion" {
+		t.Fatalf("the redraw is %q, want only the scrollback", got)
+	}
+
+	// The child resets the terminal, asks again and waits.
+	write("\x1bc" + blocked + "question again")
+	learn(func(got []byte) bool { return bytes.HasSuffix(got, []byte("question again")) })
+
+	// The next client attaches. The scrollback now has the reset.
+	h.redraw(0, 0)
+	got := learn(func(got []byte) bool { return bytes.HasSuffix(got, []byte(replay)) })
+	if want := "first screenquestion\x1bcquestion again" + replay; string(got) != want {
+		t.Fatalf("the redraw is %q, want the scrollback and then the records", got)
+	}
+	if got, want := learned.Records(), h.status.Records(); !slices.Equal(got, want) || len(got) != 1 {
+		t.Fatalf("after the redraw the daemon has %+v, the host has %+v", got, want)
 	}
 }

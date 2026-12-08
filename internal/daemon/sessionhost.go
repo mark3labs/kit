@@ -474,14 +474,34 @@ func (h *sessionHost) readDaemon(ctx context.Context, r io.Reader) {
 // back immediately — this is what a client sees after a daemon restart,
 // where nothing else could have repainted it. Then the size nudge, so the
 // child itself repaints over the top with the authoritative frame.
+//
+// The program status records follow a scrollback that has a full reset:
+// see below.
 func (h *sessionHost) redraw(cols, rows int) {
 	if replay := h.modes.Replay(); len(replay) > 0 {
 		h.send(Frame{Type: FrameData, Payload: replay})
 	}
 	if recent := h.scroll.Bytes(); len(recent) > 0 {
 		h.send(Frame{Type: FrameData, Payload: recent})
+		// The scrollback has no reports, but it can have a full reset of
+		// the terminal from some time ago. The daemon and the terminal of
+		// each client read it as a reset that comes now, and remove the
+		// records that they have. The child does not report them again:
+		// one that waits for an answer sends nothing more. So the records
+		// go out again after such a scrollback.
+		if hasFullReset(recent) {
+			h.replayStatus()
+		}
 	}
 	h.sizer.nudge(h.ptmx, winSize{cols: cols, rows: rows})
+}
+
+// hasFullReset reports whether output has a full reset of the terminal (RIS),
+// as a Tracker reads it.
+func hasFullReset(output []byte) bool {
+	probe := osc7501.NewTracker()
+	probe.Feed(output)
+	return probe.Resets() > 0
 }
 
 // rename records a display name. It lives here so it survives the daemon

@@ -1,7 +1,9 @@
 package daemon
 
 import (
+	"errors"
 	"sync"
+	"sync/atomic"
 
 	"github.com/mark3labs/kit/internal/osc7501"
 )
@@ -34,12 +36,35 @@ const outputReadSize = chunkSize - osc7501.MaxSequenceBytes
 //
 // Each link has its own lock. A client that does not read stops the output
 // to that client, and not the replay to a different client.
+//
+// For a client of the daemon, a link is one attachment of the client to one
+// session. The client gets a new link each time it attaches, and the link
+// ends when the client detaches or attaches again. The reader of a session
+// chooses the links to write to, and can then wait for a different client.
+// When it writes, a client can be on a different session already, or have a
+// new replay of the same session. Output for an attachment that is over
+// must not get to the client: see ended.
 type statusLink struct {
 	mu sync.Mutex
 	// replayed is the version of the record set in the last replay on this
 	// link.
 	replayed uint64
+	// ended says that the attachment of this link is over. mu does not
+	// guard it: a detach must not wait for a write to a client that does
+	// not read. The connection of the client reads it with its own lock
+	// held (see frameSink.writeIf), which gives the order that is
+	// necessary.
+	ended atomic.Bool
 }
+
+// errLinkEnded is the result of a write for an attachment that is over.
+var errLinkEnded = errors.New("daemon: the client left the session")
+
+// end says that the attachment of the link is over.
+func (l *statusLink) end() { l.ended.Store(true) }
+
+// current reports whether the attachment of the link is not over.
+func (l *statusLink) current() bool { return !l.ended.Load() }
 
 // statusOutput is one read of session output, after the Tracker read it.
 type statusOutput struct {

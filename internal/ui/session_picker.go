@@ -308,10 +308,16 @@ func (m *sessionPickerModel) renderRow(item PopupItem, innerWidth int, isCursor 
 	}
 
 	e := row.entry
-	right := sessionState(e)
+	// The right part of the row: who is on the session, and its age. A row
+	// that is too narrow for it and the name drops the age, and then all of
+	// it. The name is what tells two sessions apart, and the mark at its
+	// start says if a client is on the session.
+	rights := []string{sessionState(e)}
 	if !e.Started.IsZero() {
-		right += " · " + relativeTime(e.Started)
+		rights = []string{rights[0] + " · " + relativeTime(e.Started), rights[0]}
 	}
+	rights = append(rights, "")
+
 	// The program status goes before the client count: it is the part of
 	// the row that says if the session needs the user.
 	//
@@ -319,13 +325,24 @@ func (m *sessionPickerModel) renderRow(item PopupItem, innerWidth int, isCursor 
 	// name of the session, the name and the text of the state, the path.
 	// The status thus gets the columns that the name does not use, but not
 	// more than half of the row.
-	status, statusSep := "", ""
-	if sessionStatus(e) != "" {
-		statusSep = " · "
-		room := innerWidth - 2 - lipgloss.Width(sessionHead(e)) - 2 - lipgloss.Width(statusSep+right)
-		status = fitSessionStatus(e, min(room, innerWidth/2))
+	headW := lipgloss.Width(sessionHead(e))
+	var right, status, statusSep string
+	var rightW int
+	for _, right = range rights {
+		status, statusSep = "", ""
+		if sessionStatus(e) != "" {
+			if right != "" {
+				statusSep = " · "
+			}
+			room := innerWidth - 2 - headW - 2 - lipgloss.Width(statusSep+right)
+			status = fitSessionStatus(e, min(room, innerWidth/2))
+		}
+		rightW = lipgloss.Width(status + statusSep + right)
+		// indicator(2) + head + gap(1 or more) + right
+		if innerWidth-2-rightW-1 >= min(headW, sessionHeadMinCols) {
+			break
+		}
 	}
-	rightW := lipgloss.Width(status + statusSep + right)
 
 	// indicator(2) + head + gap(2) + path ... gap + right
 	//
@@ -333,10 +350,11 @@ func (m *sessionPickerModel) renderRow(item PopupItem, innerWidth int, isCursor 
 	// character is two columns, and a row that is wider than the list
 	// pushes the status out of view.
 	//
-	// The head keeps ten columns in a narrow row, with a gap of one column
-	// in place of two. It does not keep columns that the row does not have.
+	// The head keeps sessionHeadMinCols columns in a narrow row, with a gap
+	// of one column in place of two. It does not keep columns that the row
+	// does not have.
 	leftW := innerWidth - 2 - rightW
-	avail := max(leftW-2, min(10, leftW-1), 1)
+	avail := max(leftW-2, min(sessionHeadMinCols, leftW-1), 1)
 	head := ansi.Truncate(sessionHead(e), avail, "…")
 	path := ""
 	if e.Cwd != "" {
@@ -415,6 +433,12 @@ func fitSessionStatus(e SessionEntry, room int) string {
 	}
 	return sessionStatusMark(e.State)
 }
+
+// sessionHeadMinCols is the number of columns that the head of a row (the
+// mark, the name and the ID of the session) keeps before the right part of
+// the row gets columns. With fewer columns, two sessions with different names
+// look the same.
+const sessionHeadMinCols = 10
 
 // sessionStatusMinText is the smallest number of columns for the text after
 // the state (": ", some letters and "…"). With fewer columns the text is

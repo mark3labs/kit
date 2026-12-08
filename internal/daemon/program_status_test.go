@@ -289,6 +289,17 @@ func (ws *watchedSession) awaitRecord(t *testing.T, id string, state osc7501.Sta
 	}
 }
 
+// whileLinkHeld runs fn with the link of the client held, as a replay holds
+// it: the daemon cannot write session output to the client in that time. fn
+// gets the link. The link is free again when fn fails the test, so the
+// reader of the session can stop.
+func (ws *watchedSession) whileLinkHeld(fn func(link *statusLink)) {
+	link := ws.sess.statusLink(ws.wire)
+	link.mu.Lock()
+	defer link.mu.Unlock()
+	fn(link)
+}
+
 // terminal returns the records of a terminal that got what the client got.
 func (ws *watchedSession) terminal(t *testing.T) *osc7501.Tracker {
 	t.Helper()
@@ -330,26 +341,56 @@ func TestProgramStatusReplayBetweenTwoReadsOfAReport(t *testing.T) {
 
 // The output of the session goes to the client from a different goroutine. A
 // report that the daemon gets while it writes a replay is not in that replay.
-// It must get to the client after the replay, or the replay puts the older
-// record back.
+// It must get to the client after the last part of the replay: a part that
+// comes after the report has the older record, and puts it back.
+//
+// The connection of the client keeps one frame whole. It does not keep the
+// parts of a replay together: the link of the client does that. So the report
+// comes between two parts here, when no lock of the connection is held.
 func TestProgramStatusReportDuringAReplayComesAfterIt(t *testing.T) {
-	ws := newWatchedSession(t, statusWorking)
-	done := osc7501.Encode(osc7501.Report{State: osc7501.StateDone, App: "kit"})
-
-	// In the middle of the write of the replay, the child reports "done",
-	// and the daemon reads the report.
-	ws.buf.mu.Lock()
-	ws.buf.duringWrite = func() {
-		ws.write(t, done)
-		ws.awaitRecord(t, "", osc7501.StateDone)
+	ws := newWatchedSession(t)
+	// A record set that is larger than one frame. The record that changed
+	// last is in the last part of the replay.
+	const last = "job/last"
+	text := strings.Repeat("x", osc7501.MaxMsgBytes)
+	for i := 1; i < osc7501.MaxRecords; i++ {
+		ws.sess.status.Feed([]byte(osc7501.Encode(osc7501.Report{State: osc7501.StateWorking, ID: fmt.Sprintf("job/%d", i), Msg: text})))
 	}
-	ws.buf.mu.Unlock()
+	ws.sess.status.Feed([]byte(osc7501.Encode(osc7501.Report{State: osc7501.StateWorking, ID: last, Msg: text})))
+	parts, _ := ws.sess.status.Replay(chunkSize)
+	if len(parts) < 2 {
+		t.Fatalf("the replay has %d parts, want more than one", len(parts))
+	}
+	replay := string(bytes.Join(parts, nil))
+	done := osc7501.Encode(osc7501.Report{State: osc7501.StateDone, ID: last})
 
-	ws.table.sendProgramStatus(ws.sess, ws.wire)
+	link := ws.sess.statusLink(ws.wire)
+	sent := 0
+	link.writeReplay(ws.sess.status, func(part []byte) error {
+		err := ws.table.writeAttached(ws.wire, link, part)
+		if sent++; sent > 1 {
+			return err
+		}
+		// After the first part: the child reports, and the daemon reads the
+		// report. The reader of the session then writes it to the client,
+		// if nothing stops it. It gets some time for that.
+		ws.write(t, done)
+		ws.awaitRecord(t, last, osc7501.StateDone)
+		for end := time.Now().Add(100 * time.Millisecond); time.Now().Before(end); time.Sleep(2 * time.Millisecond) {
+			if strings.Contains(ws.buf.data(t), done) {
+				break
+			}
+		}
+		return err
+	})
 
-	ws.await(t, osc7501.ClearAll+osc7501.Encode(statusWorking)+done)
-	if root, _ := ws.terminal(t).Root(); root.State != osc7501.StateDone {
-		t.Fatalf("the terminal has %+v, want done", root)
+	ws.await(t, replay+done)
+	terminal := ws.terminal(t)
+	if got, want := terminal.Records(), ws.sess.status.Records(); !slices.Equal(got, want) {
+		t.Fatalf("the terminal and the daemon do not have the same records")
+	}
+	if !slices.ContainsFunc(terminal.Records(), func(r osc7501.Record) bool { return r.ID == last && r.State == osc7501.StateDone }) {
+		t.Fatalf("the terminal does not have the report that came during the replay")
 	}
 }
 
@@ -366,18 +407,17 @@ func TestProgramStatusReportInAReplayIsNotSentAgain(t *testing.T) {
 	}
 
 	// The daemon cannot write to the client now: a replay has the link.
-	link := ws.sess.statusLink(ws.wire)
-	link.mu.Lock()
-	// One record comes and goes, and one more stays: the set is full.
-	x := osc7501.Report{State: osc7501.StateWorking, ID: "x"}
-	y := osc7501.Report{State: osc7501.StateWorking, ID: "y"}
-	ws.write(t, "one "+osc7501.Encode(x)+osc7501.Encode(osc7501.Report{State: osc7501.StateClear, ID: "x"})+osc7501.Encode(y)+" two")
-	ws.awaitRecord(t, "y", osc7501.StateWorking)
+	ws.whileLinkHeld(func(link *statusLink) {
+		// One record comes and goes, and one more stays: the set is full.
+		x := osc7501.Report{State: osc7501.StateWorking, ID: "x"}
+		y := osc7501.Report{State: osc7501.StateWorking, ID: "y"}
+		ws.write(t, "one "+osc7501.Encode(x)+osc7501.Encode(osc7501.Report{State: osc7501.StateClear, ID: "x"})+osc7501.Encode(y)+" two")
+		ws.awaitRecord(t, "y", osc7501.StateWorking)
 
-	link.writeReplayLocked(ws.sess.status, func(part []byte) error {
-		return ws.table.writeTo(Frame{Type: FrameData, Session: ws.wire, Payload: part})
+		link.writeReplayLocked(ws.sess.status, func(part []byte) error {
+			return ws.table.writeAttached(ws.wire, link, part)
+		})
 	})
-	link.mu.Unlock()
 
 	parts, _ := ws.sess.status.Replay(chunkSize)
 	replay := string(bytes.Join(parts, nil))
@@ -403,16 +443,15 @@ func TestProgramStatusFullResetAfterAReplayGivesTheRecordsAgain(t *testing.T) {
 	ws := newWatchedSession(t, statusWorking)
 
 	// The daemon cannot write to the client now: a replay has the link.
-	link := ws.sess.statusLink(ws.wire)
-	link.mu.Lock()
 	y := osc7501.Report{State: osc7501.StateWorking, ID: "y"}
-	ws.write(t, "one \x1bc"+osc7501.Encode(y)+" two")
-	ws.awaitRecord(t, "y", osc7501.StateWorking)
+	ws.whileLinkHeld(func(link *statusLink) {
+		ws.write(t, "one \x1bc"+osc7501.Encode(y)+" two")
+		ws.awaitRecord(t, "y", osc7501.StateWorking)
 
-	link.writeReplayLocked(ws.sess.status, func(part []byte) error {
-		return ws.table.writeTo(Frame{Type: FrameData, Session: ws.wire, Payload: part})
+		link.writeReplayLocked(ws.sess.status, func(part []byte) error {
+			return ws.table.writeAttached(ws.wire, link, part)
+		})
 	})
-	link.mu.Unlock()
 
 	replay := osc7501.ClearAll + osc7501.Encode(y)
 	ws.await(t, replay+"one \x1bc two"+replay)
@@ -420,6 +459,109 @@ func TestProgramStatusFullResetAfterAReplayGivesTheRecordsAgain(t *testing.T) {
 	if got, want := terminal.Records(), ws.sess.status.Records(); !slices.Equal(got, want) || len(got) != 1 {
 		t.Fatalf("the terminal has %+v, the daemon has %+v", got, want)
 	}
+}
+
+// The reader of a session chooses the clients for one read of output, and
+// writes to them one after the other. A write to one client can take a long
+// time, and a client later in the list can leave the session in that time.
+// Output that was chosen for an attachment that is over must not get to the
+// client: the client is on a different session now, or it has a new replay
+// of this one, and the old output is not for its screen and its records.
+func TestSessionOutputForAnAttachmentThatIsOverIsNotWritten(t *testing.T) {
+	ws := newWatchedSession(t, statusWorking)
+	blocked := osc7501.Encode(statusBlocked)
+
+	// The reader cannot write to the client now.
+	ws.whileLinkHeld(func(*statusLink) {
+		ws.write(t, "old "+blocked)
+		ws.awaitRecord(t, "", osc7501.StateBlocked)
+		// The reader has the report. It now chooses its clients and waits
+		// for the link.
+		time.Sleep(20 * time.Millisecond)
+
+		// The client leaves the session, comes back and gets a replay.
+		ws.sess.detachClient(ws.wire)
+		ws.sess.attachClient(ws.wire, winSize{80, 24})
+		ws.table.sendProgramStatus(ws.sess, ws.wire)
+	})
+
+	// Output that comes now is for the new attachment. The reader writes
+	// it after it is done with the old output.
+	ws.write(t, " new")
+	ws.await(t, osc7501.ClearAll+blocked+" new")
+}
+
+// The status text of a session can have 2048 bytes, and a frame has 65535.
+// A list that does not go into a frame is not sent, and the client then
+// waits for it until its time limit. The text is the part that the list can
+// do without.
+func TestSessionListGoesIntoOneFrame(t *testing.T) {
+	text := strings.Repeat("界", osc7501.MaxMsgBytes/len("界"))
+	list := func(sessions int) []sessionInfo {
+		infos := make([]sessionInfo, sessions)
+		for i := range infos {
+			infos[i] = sessionInfo{ID: uint64(i + 1), Started: "2026-01-02T03:04:05Z", State: "blocked", Kind: "permission", Message: text}
+		}
+		return infos
+	}
+	decode := func(t *testing.T, payload []byte, sessions int) []sessionInfo {
+		t.Helper()
+		if len(payload) > maxPayload {
+			t.Fatalf("the list has %d bytes, want %d at most", len(payload), maxPayload)
+		}
+		var infos []sessionInfo
+		if err := json.Unmarshal(payload, &infos); err != nil {
+			t.Fatalf("decode the list: %v", err)
+		}
+		if len(infos) != sessions {
+			t.Fatalf("the list has %d sessions, want %d", len(infos), sessions)
+		}
+		for i, info := range infos {
+			if info.ID != uint64(i+1) || info.State != "blocked" || info.Kind != "permission" {
+				t.Fatalf("session %d lost its state: %+v", i+1, info)
+			}
+		}
+		return infos
+	}
+	tests := []struct {
+		name     string
+		sessions int
+		check    func(message string) bool
+	}{
+		{"all of the text when the list goes into a frame", 8, func(m string) bool { return m == text }},
+		{"short text when all of the text is too much", 40, func(m string) bool {
+			return m != "" && len(m) <= sessionListMessageBytes && strings.HasPrefix(text, m)
+		}},
+		{"no text when short text is too much", 500, func(m string) bool { return m == "" }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			payload, err := encodeSessionList(list(tt.sessions))
+			if err != nil {
+				t.Fatalf("encode the list: %v", err)
+			}
+			for _, info := range decode(t, payload, tt.sessions) {
+				if !tt.check(info.Message) {
+					t.Fatalf("session %d: the text has %d bytes", info.ID, len(info.Message))
+				}
+			}
+		})
+	}
+
+	// The daemon sends such a list.
+	table := newTestTable(t)
+	const sessions = 40
+	for id := uint64(1); id <= sessions; id++ {
+		statusSession(table, id, osc7501.Report{State: osc7501.StateBlocked, Kind: osc7501.KindPermission, Msg: text})
+	}
+	var buf lockedBuffer
+	conn := table.conns.addLocal(newFrameSink(&buf))
+	table.sendSessionList(conn.id)
+	frame, err := ReadFrame(&buf)
+	if err != nil || frame.Type != FrameSessionListReply {
+		t.Fatalf("frame = %#x (%v), want the session list", frame.Type, err)
+	}
+	decode(t, frame.Payload, sessions)
 }
 
 func TestSessionListHasTheProgramStatus(t *testing.T) {

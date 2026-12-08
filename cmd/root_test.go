@@ -15,6 +15,9 @@ func TestProgramStatusVariableWorksWithoutTheConfiguration(t *testing.T) {
 	if viper.ConfigFileUsed() != "" {
 		t.Skip("a different test loaded a configuration")
 	}
+	// The variable can be set where the tests run. An empty value is the
+	// same as no value, and t.Setenv puts the first value back afterwards.
+	t.Setenv(programStatusEnv, "")
 	if programStatusOff() {
 		t.Fatalf("the reports are off by default")
 	}

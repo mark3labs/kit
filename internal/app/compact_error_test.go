@@ -38,6 +38,14 @@ func TestCompactErrorHasAClassOnlyForAProviderFailure(t *testing.T) {
 		{name: "a temporary failure with no status", err: wrap(&fantasy.ProviderError{TransientError: true, Message: "try again"}), want: kit.ErrProviderUnavailable},
 		{name: "a provider error with no status", err: wrap(&fantasy.ProviderError{Message: "rate limit reached"}), want: kit.ErrRateLimit},
 		{name: "a provider error that says nothing", err: wrap(&fantasy.ProviderError{StatusCode: 418, Message: "teapot"})},
+		// The text has a number or a word that a different class has. The
+		// status says what the failure is.
+		{name: "server failure with a number in the request ID", err: wrap(&fantasy.ProviderError{StatusCode: 503, Message: "upstream failed, request req_4291"}), want: kit.ErrProviderUnavailable},
+		{name: "server failure with a status in the text", err: wrap(&fantasy.ProviderError{StatusCode: 500, Message: "the worker got status 401 from storage"}), want: kit.ErrProviderUnavailable},
+		{name: "rate limit with a word of a different class", err: wrap(&fantasy.ProviderError{StatusCode: 429, Message: "authentication service is slow"}), want: kit.ErrRateLimit},
+		{name: "request refused with a word of a different class", err: wrap(&fantasy.ProviderError{StatusCode: 400, Message: "the field timeout is not correct"}), want: kit.ErrInvalidRequest},
+		{name: "request refused with a number of a different class", err: wrap(&fantasy.ProviderError{StatusCode: 422, Message: "max_tokens must be less than 4290"}), want: kit.ErrInvalidRequest},
+		{name: "a key that is not correct with a general status", err: wrap(&fantasy.ProviderError{StatusCode: 400, Message: "invalid api key"}), want: kit.ErrAuth},
 		{name: "no answer from the provider", err: wrap(&url.Error{Op: "Post", URL: "https://api.example.com/v1", Err: errors.New("connection refused")}), want: kit.ErrProviderUnavailable},
 		{name: "no connection", err: wrap(&net.OpError{Op: "dial", Net: "tcp", Err: errors.New("no route to host")}), want: kit.ErrProviderUnavailable},
 

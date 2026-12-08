@@ -173,3 +173,43 @@ func TestSessionPickerRowWithWideTextFitsItsWidth(t *testing.T) {
 		}
 	}
 }
+
+// In a narrow list, the right part of a row (the clients, the age) takes
+// the columns of the name, and two sessions with different names then look
+// the same. The name is what tells them apart, so the age goes first, then
+// the clients. The mark of the state stays.
+func TestSessionPickerNarrowRowKeepsTheName(t *testing.T) {
+	m := newSessionPickerModel(nil, "Live sessions")
+	started := time.Now().Add(-3 * time.Hour)
+	entry := func(id uint64, name string) SessionEntry {
+		return SessionEntry{ID: id, Name: name, Clients: 2, Started: started, State: osc7501.StateBlocked, Kind: osc7501.KindPermission}
+	}
+	row := func(e SessionEntry, width int) string {
+		return stripAnsi(m.renderRow(PopupItem{Meta: pickerRow{entry: e, selectable: true}}, width, false))
+	}
+	mark := sessionStatusMark(osc7501.StateBlocked)
+
+	// A list of 24 columns: the list of a terminal with 36 columns.
+	api, web := row(entry(3, "api-server"), 24), row(entry(4, "web-client"), 24)
+	for name, got := range map[string]string{"api-server (3)": api, "web-client (4)": web} {
+		if !strings.Contains(got, name) || !strings.Contains(got, mark) {
+			t.Errorf("the row is %q, want the name %q and the mark %q", got, name, mark)
+		}
+		if w := lipgloss.Width(got); w > 24 {
+			t.Errorf("the row has %d columns, want 24 at most: %q", w, got)
+		}
+	}
+
+	// The age goes before the clients.
+	if got := row(entry(3, "api-server"), 28); !strings.Contains(got, "2 clients") || strings.Contains(got, "3h") || !strings.Contains(got, "api-serv") {
+		t.Errorf("the row is %q, want the name, the clients and no age", got)
+	}
+	// A short name leaves room for all of the right part.
+	if got := row(entry(3, "api"), 30); !strings.Contains(got, "api (3)") || !strings.Contains(got, "2 clients · 3h") {
+		t.Errorf("the row is %q, want the name, the clients and the age", got)
+	}
+	// A row with room has all of the right part.
+	if got := row(entry(3, "api-server"), 74); !strings.Contains(got, "2 clients · 3h") || !strings.Contains(got, "api-server (3)") {
+		t.Errorf("the row is %q, want the name, the clients and the age", got)
+	}
+}

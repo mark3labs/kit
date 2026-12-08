@@ -39,18 +39,41 @@ func compactError(err error) error {
 // in its chain, or nil.
 //
 // The typed facts of the answer come first: a status or a flag with only one
-// meaning. Then comes the class that the SDK finds for the same error in a
-// turn: a provider can tell a full context window with a status 400 and a
-// text. A general status comes last.
+// meaning. The text of the answer is read only when they say nothing, with
+// the rules that the SDK has for the error of a turn. Those rules look for
+// short words and numbers, and an answer can have such a number in the ID of
+// a request. So the text does not change the class of a typed fact.
+//
+// A status 400 or 422 says that the provider refused the request. The text
+// can then say more exactly why: providers tell a full context window, or a
+// key that is not correct, in this way. It cannot say that the provider is
+// not available or that there is a rate limit: the provider answered, and a
+// rate limit has its own status.
 func providerErrorClass(err error, providerErr *fantasy.ProviderError) error {
-	switch code := providerErr.StatusCode; {
+	code := providerErr.StatusCode
+	switch {
 	case providerErr.IsContextTooLarge(), code == http.StatusRequestEntityTooLarge:
 		return kit.ErrContextOverflow
 	case code == http.StatusTooManyRequests:
 		return kit.ErrRateLimit
 	case providerErr.AuthError, code == http.StatusUnauthorized, code == http.StatusForbidden:
 		return kit.ErrAuth
+	case providerErr.TransientError, code >= http.StatusInternalServerError:
+		return kit.ErrProviderUnavailable
 	}
+	fromText := textClass(err)
+	if code == http.StatusBadRequest || code == http.StatusUnprocessableEntity {
+		if errors.Is(fromText, kit.ErrContextOverflow) || errors.Is(fromText, kit.ErrAuth) {
+			return fromText
+		}
+		return kit.ErrInvalidRequest
+	}
+	return fromText
+}
+
+// textClass returns the class that the SDK finds in the text of an error, or
+// nil.
+func textClass(err error) error {
 	classified := kit.ClassifyProviderError(err)
 	for _, class := range []error{
 		kit.ErrContextOverflow, kit.ErrRateLimit, kit.ErrAuth,
@@ -59,12 +82,6 @@ func providerErrorClass(err error, providerErr *fantasy.ProviderError) error {
 		if errors.Is(classified, class) {
 			return class
 		}
-	}
-	switch code := providerErr.StatusCode; {
-	case providerErr.TransientError, code >= http.StatusInternalServerError:
-		return kit.ErrProviderUnavailable
-	case code == http.StatusBadRequest, code == http.StatusUnprocessableEntity:
-		return kit.ErrInvalidRequest
 	}
 	return nil
 }

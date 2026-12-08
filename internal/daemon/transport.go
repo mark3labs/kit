@@ -40,6 +40,16 @@ func newFrameSink(w io.Writer) *frameSink { return &frameSink{w: w} }
 
 // write emits one frame. It is safe for concurrent use.
 func (s *frameSink) write(f Frame) error {
+	return s.writeIf(f, nil)
+}
+
+// writeIf emits one frame if current returns true, and returns
+// errLinkEnded if it does not. A nil current is always true.
+//
+// current runs with the sink held. No other frame thus goes out between
+// the check and the write: a frame that passes the check is on the
+// connection before each frame that a later change of state puts there.
+func (s *frameSink) writeIf(f Frame, current func() bool) error {
 	if s == nil {
 		return errSinkClosed
 	}
@@ -47,6 +57,9 @@ func (s *frameSink) write(f Frame) error {
 	defer s.mu.Unlock()
 	if s.closed || s.w == nil {
 		return errSinkClosed
+	}
+	if current != nil && !current() {
+		return errLinkEnded
 	}
 	return WriteFrame(s.w, f.Type, f.Session, f.Payload)
 }
