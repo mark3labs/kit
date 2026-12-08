@@ -137,6 +137,10 @@ func Symbols() interp.Exports {
 			"EditorConfig":         reflect.ValueOf((*EditorConfig)(nil)),
 
 			// Prompt types
+			"PromptKind":              reflect.ValueOf((*PromptKind)(nil)),
+			"PromptKindQuestion":      reflect.ValueOf(PromptKindQuestion),
+			"PromptKindPermission":    reflect.ValueOf(PromptKindPermission),
+			"PromptKindAuth":          reflect.ValueOf(PromptKindAuth),
 			"PromptSelectConfig":      reflect.ValueOf((*PromptSelectConfig)(nil)),
 			"PromptSelectResult":      reflect.ValueOf((*PromptSelectResult)(nil)),
 			"PromptConfirmConfig":     reflect.ValueOf((*PromptConfirmConfig)(nil)),

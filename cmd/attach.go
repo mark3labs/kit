@@ -38,6 +38,9 @@ func sessionPickerFor(ctx context.Context, entries []daemon.SessionEntry, input 
 			Cwd:     e.Cwd,
 			Name:    e.Name,
 			Host:    e.Host,
+			State:   e.State,
+			Kind:    e.Kind,
+			Message: e.Message,
 		}
 	}
 	pick, err := ui.RunSessionPicker(ctx, view, input, title)

@@ -20,6 +20,7 @@ import (
 	"github.com/creack/pty"
 
 	"github.com/mark3labs/kit/internal/clipboard"
+	"github.com/mark3labs/kit/internal/osc7501"
 )
 
 // Serve runs the daemon until ctx is cancelled: bind the stable endpoint
@@ -215,6 +216,13 @@ type remoteSession struct {
 	// session and knows nothing about it yet.
 	modes *termModes
 
+	// status has the program status records (OSC 7501) that the child
+	// reported: it works, it waits for the user, it is done. The session
+	// list shows them, and a client that attaches gets them, because the
+	// child sends a report only when its state changes. See
+	// sendProgramStatus.
+	status *osc7501.Tracker
+
 	mu      sync.Mutex
 	name    string             // user-set display name, empty until renamed
 	clients map[uint32]winSize // attached wire ids -> last known size (0,0 = unknown)
@@ -275,6 +283,65 @@ func (t *sessionTable) sendTermModes(s *remoteSession, wire uint32) {
 	if replay := s.modes.Replay(); len(replay) > 0 {
 		_ = t.writeTo(Frame{Type: FrameData, Session: wire, Payload: replay})
 	}
+}
+
+// sendProgramStatus gives one client the program status records of the
+// session, so that its terminal knows what the session does.
+//
+// The child reports a state when the state changes and not again. A client
+// that attaches later did not see the report: without this, its terminal
+// shows no state for a session that has worked for ten minutes, or that
+// waits for an answer. The session's recent output cannot help, because the
+// reports are not kept in it (see sessionHost.pump).
+//
+// The replay starts with a clear, so the terminal has exactly the records of
+// this session afterwards, and none from a session that the client showed
+// before. It goes to the asking client only.
+//
+// The session's output goes to the same client from a different goroutine. A
+// report there can be newer than this replay and arrive before it; the replay
+// would then put the older record back. Thus the version is compared after
+// the write, and the replay is sent again if a report came in between.
+func (t *sessionTable) sendProgramStatus(s *remoteSession, wire uint32) {
+	if s.status == nil {
+		return
+	}
+	for range statusReplayTries {
+		// A full record set is larger than one frame. Each part has only
+		// complete reports, so the output of the session can go between two
+		// parts.
+		parts, version := s.status.Replay(chunkSize)
+		for _, part := range parts {
+			if err := t.writeTo(Frame{Type: FrameData, Session: wire, Payload: part}); err != nil {
+				return
+			}
+		}
+		if s.status.Version() == version {
+			return
+		}
+	}
+}
+
+// statusReplayTries bounds the replays of program status records for one
+// request. A second try is necessary only when a report arrives during the
+// first one. The limit is for a child that sends reports without a stop.
+const statusReplayTries = 3
+
+// programStatus returns the state of the session for the session list: the
+// record that tells the user most (see osc7501.Tracker.Summary).
+func (s *remoteSession) programStatus() (state, kind, message string) {
+	if s.status == nil {
+		return "", "", ""
+	}
+	rec, ok := s.status.Summary()
+	if !ok {
+		return "", "", ""
+	}
+	message = rec.Msg
+	if message == "" {
+		message = rec.Title
+	}
+	return string(rec.State), string(rec.Kind), message
 }
 
 type winSize struct{ cols, rows int }
@@ -489,8 +556,11 @@ func (t *sessionTable) runFrameSource(ctx context.Context, r io.Reader, wire uin
 				// over the screen, which is also the moment its terminal
 				// needs the modes the child set before it arrived. The
 				// modes go first: the repaint that follows is drawn into
-				// a terminal already in the right state.
+				// a terminal already in the right state. The program
+				// status records go with them for the same reason: the
+				// child reported each one once.
 				t.sendTermModes(sess, frame.Session)
+				t.sendProgramStatus(sess, frame.Session)
 				sess.nudgeRedraw()
 			}
 		case FrameSessionRename:
@@ -763,6 +833,12 @@ type sessionInfo struct {
 	Started string `json:"started"`
 	Cwd     string `json:"cwd,omitempty"`
 	Name    string `json:"name,omitempty"`
+	// State, Kind and Message are the program status that the session
+	// reported with OSC 7501. They are empty for a session that reported
+	// none. A client that does not know the fields ignores them.
+	State   string `json:"state,omitempty"`
+	Kind    string `json:"kind,omitempty"`
+	Message string `json:"message,omitempty"`
 }
 
 // renameSession applies a client's rename request: {id u64 BE, name}.
@@ -843,6 +919,7 @@ func (t *sessionTable) sendSessionList(wire uint32) {
 			Name:    sess.displayName(),
 			Cwd:     t.sessionCwd(sess),
 		}
+		info.State, info.Kind, info.Message = sess.programStatus()
 		infos = append(infos, info)
 	}
 	// A stable order keeps the picker's rows from jumping between
@@ -886,6 +963,7 @@ func (t *sessionTable) attachSession(ctx context.Context, wire uint32, payload [
 			started: time.Now(),
 			clients: make(map[uint32]winSize),
 			modes:   newTermModes(),
+			status:  osc7501.NewTracker(),
 		}
 		// Reserve the id, but do not publish a session with an unset io.
 		// Other clients can list, attach, or send live terminal frames while
@@ -1026,6 +1104,12 @@ func (t *sessionTable) watchSession(s *remoteSession) {
 				// sends each one once.
 				if sess.modes != nil {
 					sess.modes.Feed(buf[:n])
+				}
+				// The program status reports are read on the way past
+				// too, before the output goes to the clients: a replay
+				// to a client that attaches relies on that order.
+				if sess.status != nil {
+					sess.status.Feed(buf[:n])
 				}
 				for _, wire := range sess.clientIDs() {
 					// Write errors mean the tunnel is gone; the restart

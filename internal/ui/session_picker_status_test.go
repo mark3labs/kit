@@ -1,0 +1,139 @@
+package ui
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"charm.land/lipgloss/v2"
+
+	"github.com/mark3labs/kit/internal/osc7501"
+)
+
+// Tests for the program status (OSC 7501) in the session picker.
+
+func TestSessionStatusText(t *testing.T) {
+	tests := []struct {
+		name  string
+		entry SessionEntry
+		want  string
+	}{
+		{"a session that reported nothing", SessionEntry{}, ""},
+		{"an idle session has no mark", SessionEntry{State: osc7501.StateIdle, Message: "ready"}, ""},
+		{"a state that is not known has no mark", SessionEntry{State: "sleeping", Message: "zzz"}, ""},
+		{"working with the tool name", SessionEntry{State: osc7501.StateWorking, Message: "bash"}, "◐ working: bash"},
+		{"working with no text", SessionEntry{State: osc7501.StateWorking}, "◐ working"},
+		{"blocked with text", SessionEntry{State: osc7501.StateBlocked, Kind: osc7501.KindPermission, Message: "Approval needed"},
+			"▲ blocked: Approval needed"},
+		{"blocked with no text shows the kind", SessionEntry{State: osc7501.StateBlocked, Kind: osc7501.KindAuth}, "▲ blocked: auth"},
+		{"done", SessionEntry{State: osc7501.StateDone}, "✓ done"},
+		{"error with text", SessionEntry{State: osc7501.StateError, Message: "rate limit"}, "✗ error: rate limit"},
+		// The text comes from the program in the session. It cannot colour
+		// the row, start a new line or turn the text round.
+		{"text that is not trusted", SessionEntry{State: osc7501.StateError, Message: "\x1b[31mred\u202etxt.exe\nnext\u200b  line"},
+			"✗ error: [31mredtxt.exe next line"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := sessionStatus(tt.entry); got != tt.want {
+				t.Errorf("sessionStatus() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// pickerLines renders the picker and returns its lines as plain text.
+func pickerLines(m *sessionPickerModel) []string {
+	return strings.Split(stripAnsi(m.View().Content), "\n")
+}
+
+// lineWith returns the first line that contains want, or "".
+func lineWith(lines []string, want string) string {
+	for _, line := range lines {
+		if strings.Contains(line, want) {
+			return line
+		}
+	}
+	return ""
+}
+
+func TestSessionPickerShowsTheProgramStatus(t *testing.T) {
+	m := newSessionPickerModel([]SessionEntry{
+		{ID: 1, Name: "quiet", Started: time.Now(), State: osc7501.StateIdle},
+		{ID: 2, Name: "asks", Started: time.Now(), State: osc7501.StateBlocked, Kind: osc7501.KindPermission, Message: "Approval needed"},
+		{ID: 3, Name: "builds", Started: time.Now(), State: osc7501.StateWorking, Message: "bash"},
+		{ID: 4, Name: "old", Started: time.Now()},
+	}, "Live sessions")
+	m.width, m.height = 100, 40
+
+	lines := pickerLines(m)
+	if line := lineWith(lines, "asks"); !strings.Contains(line, "▲ blocked: Approval needed") {
+		t.Errorf("the row of the blocked session is %q", line)
+	}
+	if line := lineWith(lines, "builds"); !strings.Contains(line, "◐ working: bash") {
+		t.Errorf("the row of the working session is %q", line)
+	}
+	for _, name := range []string{"quiet", "old"} {
+		line := lineWith(lines, name)
+		if line == "" {
+			t.Fatalf("no row for the session %q", name)
+		}
+		for _, mark := range []string{"◐", "▲", "✓", "✗"} {
+			if strings.Contains(line, mark) {
+				t.Errorf("the row of the session %q has a mark: %q", name, line)
+			}
+		}
+	}
+
+	// The search line finds the sessions that wait for the user.
+	for _, ch := range "blocked" {
+		pressKey(t, m, string(ch))
+	}
+	var found []string
+	for _, item := range m.popup.Items() {
+		if row := item.Meta.(pickerRow); row.selectable && !row.isNew {
+			found = append(found, row.entry.Name)
+		}
+	}
+	if len(found) != 1 || found[0] != "asks" {
+		t.Errorf("the search for \"blocked\" found %v, want [asks]", found)
+	}
+}
+
+// The text of a session is not trusted, and it can be long. It does not get
+// to the terminal as an escape sequence, and it does not push the name of the
+// session out of the row. A row that is narrow keeps the mark.
+func TestSessionPickerStatusTextIsSafeAndShort(t *testing.T) {
+	evil := "\x1b]0;new title\x07\x1b[2J" + strings.Repeat("long text ", 40)
+	wantStatus := map[int]string{120: "✗ error: ]0;new title", 80: "✗ error: ]0;", 50: "✗ · "}
+	for _, width := range []int{120, 80, 50} {
+		m := newSessionPickerModel([]SessionEntry{
+			{ID: 7, Name: "session-name", Started: time.Now(), State: osc7501.StateError, Message: evil},
+		}, "Live sessions")
+		m.width, m.height = width, 24
+
+		frame := m.View().Content
+		if strings.Contains(frame, "\x1b]0;") || strings.Contains(frame, "\x1b[2J") {
+			t.Errorf("width %d: an escape sequence of the session is in the frame", width)
+		}
+		row := lineWith(strings.Split(frame, "\n"), "✗")
+		if !strings.Contains(stripAnsi(row), wantStatus[width]) {
+			t.Fatalf("width %d: the row has no %q:\n%s", width, wantStatus[width], stripAnsi(frame))
+		}
+		// The narrowest row has no room for the number after the name.
+		wantName := "session-name (7)"
+		if width == 50 {
+			wantName = "session-name"
+		}
+		if !strings.Contains(stripAnsi(row), wantName) {
+			t.Errorf("width %d: the status pushed the name out: %q", width, stripAnsi(row))
+		}
+		// The box of the picker has the same width on each line: a row
+		// that is too long would push its border out.
+		for line := range strings.SplitSeq(frame, "\n") {
+			if lipgloss.Width(line) != lipgloss.Width(row) {
+				t.Fatalf("width %d: the lines have different widths:\n%s", width, stripAnsi(frame))
+			}
+		}
+	}
+}

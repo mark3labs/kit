@@ -164,6 +164,7 @@ func buildInteractiveExtensionContext(deps extensionContextDeps) extensions.Cont
 			PromptType: "select",
 			Message:    config.Message,
 			Options:    config.Options,
+			Kind:       string(config.Kind),
 			ResponseCh: ch,
 		})
 		resp := waitExtensionResponse(appInstance.Context(), ch, app.PromptResponse{Cancelled: true})
@@ -179,6 +180,7 @@ func buildInteractiveExtensionContext(deps extensionContextDeps) extensions.Cont
 			Message:         config.Message,
 			Options:         config.Options,
 			DefaultSelected: config.DefaultSelected,
+			Kind:            string(config.Kind),
 			ResponseCh:      ch,
 		})
 		resp := waitExtensionResponse(appInstance.Context(), ch, app.PromptResponse{Cancelled: true})
@@ -200,6 +202,7 @@ func buildInteractiveExtensionContext(deps extensionContextDeps) extensions.Cont
 			PromptType: "confirm",
 			Message:    config.Message,
 			Default:    def,
+			Kind:       string(config.Kind),
 			ResponseCh: ch,
 		})
 		resp := waitExtensionResponse(appInstance.Context(), ch, app.PromptResponse{Cancelled: true})
@@ -215,6 +218,7 @@ func buildInteractiveExtensionContext(deps extensionContextDeps) extensions.Cont
 			Message:     config.Message,
 			Placeholder: config.Placeholder,
 			Default:     config.Default,
+			Kind:        string(config.Kind),
 			ResponseCh:  ch,
 		})
 		resp := waitExtensionResponse(appInstance.Context(), ch, app.PromptResponse{Cancelled: true})

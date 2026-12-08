@@ -18,6 +18,8 @@ import (
 
 	"github.com/charmbracelet/log"
 	"github.com/creack/pty"
+
+	"github.com/mark3labs/kit/internal/osc7501"
 )
 
 // The session supervisor: one process per hosted session.
@@ -74,6 +76,7 @@ func RunSessionHost(ctx context.Context, configPath string) error {
 		started: time.Now(),
 		modes:   newTermModes(),
 		scroll:  newScrollback(scrollbackLimit),
+		status:  osc7501.NewTracker(),
 		done:    make(chan struct{}),
 	}
 	if err := h.start(); err != nil {
@@ -180,6 +183,11 @@ type sessionHost struct {
 	// daemon is the part that goes away.
 	modes  *termModes
 	scroll *scrollback
+	// status has the program status records (OSC 7501) that the child
+	// reported. The daemon keeps its own copy from the output that it reads;
+	// this copy is for a daemon that connects later and did not see the
+	// reports. See replayStatus.
+	status *osc7501.Tracker
 
 	mu   sync.Mutex
 	name string
@@ -240,12 +248,20 @@ func (h *sessionHost) start() error {
 // the child on a full PTY buffer until someone reattached.
 func (h *sessionHost) pump() {
 	buf := make([]byte, chunkSize)
+	var kept []byte
 	for {
 		n, err := h.ptmx.Read(buf)
 		if n > 0 {
 			chunk := buf[:n]
 			h.modes.Feed(chunk)
-			h.scroll.Write(chunk)
+			// A program status report says what the child does NOW. One
+			// that is replayed from the scrollback says what the child did
+			// some time ago, and a terminal can tell the user about it
+			// again: a question that was answered an hour ago. So the
+			// reports go to the record set and not into the scrollback.
+			// The daemon gives the records to each client that attaches.
+			kept = h.status.Filter(kept[:0], chunk)
+			h.scroll.Write(kept)
 			h.send(Frame{Type: FrameData, Payload: chunk})
 		}
 		if err != nil {
@@ -337,6 +353,7 @@ func (h *sessionHost) serve(ctx context.Context, conn net.Conn) {
 		// makes "one driver at a time" true rather than merely intended.
 		_ = prevConn.Close()
 	}
+	h.replayStatus()
 
 	go func() {
 		defer func() {
@@ -353,6 +370,38 @@ func (h *sessionHost) serve(ctx context.Context, conn net.Conn) {
 		}()
 		h.readDaemon(ctx, conn)
 	}()
+}
+
+// replayStatus gives the program status records to a daemon that has just
+// connected.
+//
+// A daemon learns the records from the output that passes through it. A
+// daemon that adopts this session did not see the reports that came before
+// it, so it would list the session with no state until the child's next
+// report. That can be a long time: a child that waits for an answer sends
+// nothing more.
+//
+// The replay goes into the output stream, where the daemon reads reports
+// already, so the link needs no new frame. The pump can send a newer report
+// at the same time, and the replay that comes after it would put the older
+// record back. Thus the version is compared after the send, and the replay
+// is sent again if a report came in between.
+func (h *sessionHost) replayStatus() {
+	if len(h.status.Records()) == 0 {
+		// A report that comes from now on goes out through the pump.
+		return
+	}
+	for range statusReplayTries {
+		// One frame for each part: a part has only complete reports, so a
+		// frame of the pump between two parts does not break one.
+		parts, version := h.status.Replay(chunkSize)
+		for _, part := range parts {
+			h.send(Frame{Type: FrameData, Payload: part})
+		}
+		if h.status.Version() == version {
+			return
+		}
+	}
 }
 
 // readDaemon consumes the driving daemon's frames.

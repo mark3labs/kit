@@ -49,6 +49,7 @@ export default {
       group: "Advanced",
       pages: [
           "advanced/remote-sessions",
+          "advanced/program-status",
           "advanced/subagents",
           "advanced/code-mode",
           "advanced/json-output",

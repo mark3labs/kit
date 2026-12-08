@@ -3,13 +3,16 @@ package ui
 import (
 	"context"
 	"fmt"
+	"image/color"
 	"os"
 	"strings"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
+	"github.com/mark3labs/kit/internal/osc7501"
 	"github.com/mark3labs/kit/internal/ui/style"
 )
 
@@ -30,6 +33,14 @@ type SessionEntry struct {
 	// daemon the client is connected to; the hub picker sets it so
 	// sessions from several machines can be listed together.
 	Host string
+	// State is the program status that the session reported with OSC 7501.
+	// Empty means that the session reported none.
+	State osc7501.State
+	// Kind says what a blocked session waits for.
+	Kind osc7501.Kind
+	// Message is one line from the session about its state. It is text
+	// that is not trusted: the picker shows it through osc7501.DisplayText.
+	Message string
 }
 
 // SessionPick is the outcome of the picker.
@@ -111,7 +122,9 @@ func (m *sessionPickerModel) buildItems() []PopupItem {
 		case row.isNew:
 			items = append(items, PopupItem{Label: newSessionLabel, Meta: row})
 		default:
-			haystack := strings.TrimSpace(sessionHead(row.entry) + " " + row.entry.Cwd)
+			// The status is in the haystack too, so that "blocked" finds
+			// the sessions that wait for the user.
+			haystack := strings.TrimSpace(sessionHead(row.entry) + " " + row.entry.Cwd + " " + sessionStatus(row.entry))
 			items = append(items, PopupItem{Label: haystack, Meta: row})
 		}
 	}
@@ -299,7 +312,20 @@ func (m *sessionPickerModel) renderRow(item PopupItem, innerWidth int, isCursor 
 	if !e.Started.IsZero() {
 		right += " · " + relativeTime(e.Started)
 	}
-	rightW := lipgloss.Width(right)
+	// The program status goes before the client count: it is the part of
+	// the row that says if the session needs the user.
+	//
+	// The row gives its width in this order: the mark of the state, the
+	// name of the session, the name and the text of the state, the path.
+	// The status thus gets the columns that the name does not use, but not
+	// more than half of the row.
+	status, statusSep := "", ""
+	if sessionStatus(e) != "" {
+		statusSep = " · "
+		room := innerWidth - 2 - lipgloss.Width(sessionHead(e)) - 2 - lipgloss.Width(statusSep+right)
+		status = fitSessionStatus(e, min(room, innerWidth/2))
+	}
+	rightW := lipgloss.Width(status + statusSep + right)
 
 	// indicator(2) + head + gap(2) + path ... gap + right
 	avail := max(innerWidth-2-rightW-2, 10)
@@ -319,7 +345,7 @@ func (m *sessionPickerModel) renderRow(item PopupItem, innerWidth int, isCursor 
 	spacing := max(innerWidth-2-lipgloss.Width(left)-rightW, 1)
 
 	if isCursor {
-		return indicator + left + strings.Repeat(" ", spacing) + right
+		return indicator + left + strings.Repeat(" ", spacing) + status + statusSep + right
 	}
 
 	headStyle := lipgloss.NewStyle().Foreground(theme.Text).Background(theme.Background)
@@ -332,7 +358,96 @@ func (m *sessionPickerModel) renderRow(item PopupItem, innerWidth int, isCursor 
 	if path != "" {
 		out += mutedStyle.Render("  " + path)
 	}
-	return out + strings.Repeat(" ", spacing) + mutedStyle.Render(right)
+	out += strings.Repeat(" ", spacing)
+	if status != "" {
+		statusStyle := lipgloss.NewStyle().Foreground(sessionStatusColor(e.State, theme)).Background(theme.Background)
+		out += statusStyle.Render(status)
+	}
+	return out + mutedStyle.Render(statusSep+right)
+}
+
+// sessionStatus is the mark and the text for the program status of a
+// session: what the session reported with OSC 7501. It is empty for a session
+// that is idle or reported nothing, so that the sessions that work or need the
+// user are the ones with a mark.
+//
+// The message comes from the program in the session, and for a remote host
+// from a different machine. It is shown as plain text with the characters
+// removed that change how text looks (see osc7501.DisplayText).
+func sessionStatus(e SessionEntry) string {
+	label := sessionStatusLabel(e.State)
+	if label == "" {
+		return ""
+	}
+	detail := strings.Join(strings.Fields(osc7501.DisplayText(e.Message)), " ")
+	if detail == "" && e.State == osc7501.StateBlocked {
+		detail = string(e.Kind)
+	}
+	if detail != "" {
+		label += ": " + detail
+	}
+	return label
+}
+
+// fitSessionStatus returns the status of a session in not more than room
+// columns: all of it, or with its text cut short, or only the mark and the
+// state, or only the mark when the row is very narrow. The mark always
+// stays: it is what tells the user that the session needs them.
+func fitSessionStatus(e SessionEntry, room int) string {
+	status, label := sessionStatus(e), sessionStatusLabel(e.State)
+	switch {
+	case lipgloss.Width(status) <= room:
+		return status
+	case room >= lipgloss.Width(label)+sessionStatusMinText:
+		return ansi.Truncate(status, room, "…")
+	case room >= lipgloss.Width(label):
+		return label
+	}
+	return sessionStatusMark(e.State)
+}
+
+// sessionStatusMinText is the smallest number of columns for the text after
+// the state (": ", some letters and "…"). With fewer columns the text is
+// left out, because two letters of it tell the user nothing.
+const sessionStatusMinText = 8
+
+// sessionStatusMark is the mark of a state, or "" for a state that the
+// picker does not show.
+func sessionStatusMark(state osc7501.State) string {
+	switch state {
+	case osc7501.StateWorking:
+		return "◐"
+	case osc7501.StateBlocked:
+		return "▲"
+	case osc7501.StateDone:
+		return "✓"
+	case osc7501.StateError:
+		return "✗"
+	}
+	return ""
+}
+
+// sessionStatusLabel is the mark and the name of a state, or "" for a state
+// that the picker does not show.
+func sessionStatusLabel(state osc7501.State) string {
+	mark := sessionStatusMark(state)
+	if mark == "" {
+		return ""
+	}
+	return mark + " " + string(state)
+}
+
+// sessionStatusColor is the colour of the status of a row.
+func sessionStatusColor(state osc7501.State, theme style.Theme) color.Color {
+	switch state {
+	case osc7501.StateBlocked:
+		return theme.Warning
+	case osc7501.StateDone:
+		return theme.Success
+	case osc7501.StateError:
+		return theme.Error
+	}
+	return theme.Info
 }
 
 // sessionHead identifies one session. A named session leads with its name;

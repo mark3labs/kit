@@ -72,6 +72,7 @@ func Init(api ext.API) {
 
 		result := ctx.PromptConfirm(ext.PromptConfirmConfig{
 			Message: "Command: " + input.Command + "\n(" + reason + ")\n\nAllow execution?",
+			Kind:    ext.PromptKindPermission,
 		})
 		if result.Cancelled || !result.Value {
 			return &ext.ToolCallResult{

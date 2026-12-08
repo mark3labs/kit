@@ -34,6 +34,7 @@ A powerful, extensible AI coding agent CLI with multi-provider support, built-in
 - **Model Persistence**: Model and thinking level selections are automatically saved and restored across sessions
 - **Prompt Templates**: Create reusable prompt templates with shell-style argument substitution
 - **Interactive TUI**: Rich terminal interface powered by Bubble Tea with streaming, syntax highlighting, and custom rendering
+- **Program Status**: The TUI tells the terminal if it works, waits for you, is done or failed (Program Status Protocol, OSC 7501), and the session picker shows the same state for each session. Set `program-status: false` to turn it off
 - **Session Management**: Tree-based conversation history with branching support
 - **Non-Interactive Mode**: Script-friendly positional args with JSON output
 - **GitHub Integration**: Scaffold a GitHub Actions workflow with `kit github install` to run Kit as a collaborator/reviewer on `/kit` comments

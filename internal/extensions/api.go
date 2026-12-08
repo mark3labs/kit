@@ -1934,6 +1934,28 @@ type WidgetConfig struct {
 // Interactive prompt types (exposed to Yaegi — concrete structs)
 // ---------------------------------------------------------------------------
 
+// PromptKind says what an interactive prompt waits for.
+//
+// When a prompt opens while the agent works, the session cannot continue
+// until the user answers. Kit then reports the session to the terminal as
+// blocked, with this kind (Program Status Protocol, OSC 7501). A terminal
+// that knows the protocol can show a different mark for a session that needs
+// an approval and for one that has a question. The kind does not change how
+// the prompt looks or works.
+type PromptKind string
+
+const (
+	// PromptKindQuestion is for a prompt that asks the user for an answer.
+	// It is the default.
+	PromptKindQuestion PromptKind = "question"
+	// PromptKindPermission is for a prompt that asks the user to approve an
+	// operation, for example a tool call.
+	PromptKindPermission PromptKind = "permission"
+	// PromptKindAuth is for a prompt that asks the user for a login, a
+	// token or a password.
+	PromptKindAuth PromptKind = "auth"
+)
+
 // PromptSelectConfig configures a selection prompt that presents the user
 // with a list of options to choose from.
 type PromptSelectConfig struct {
@@ -1941,6 +1963,11 @@ type PromptSelectConfig struct {
 	Message string
 	// Options is the list of choices the user can select from.
 	Options []string
+	// Kind says what the prompt waits for. Kit sends it to the terminal
+	// as the program status when the prompt opens during a turn, so the
+	// user can see why the session stopped (see PromptKind). An empty
+	// value is the same as PromptKindQuestion.
+	Kind PromptKind
 }
 
 // PromptSelectResult is the response from a selection prompt.
@@ -1960,6 +1987,11 @@ type PromptConfirmConfig struct {
 	Message string
 	// DefaultValue is the pre-selected answer (true = Yes).
 	DefaultValue bool
+	// Kind says what the prompt waits for. Kit sends it to the terminal
+	// as the program status when the prompt opens during a turn, so the
+	// user can see why the session stopped (see PromptKind). An empty
+	// value is the same as PromptKindQuestion.
+	Kind PromptKind
 }
 
 // PromptConfirmResult is the response from a confirmation prompt.
@@ -1978,6 +2010,11 @@ type PromptInputConfig struct {
 	Placeholder string
 	// Default is the pre-filled value in the input field.
 	Default string
+	// Kind says what the prompt waits for. Kit sends it to the terminal
+	// as the program status when the prompt opens during a turn, so the
+	// user can see why the session stopped (see PromptKind). An empty
+	// value is the same as PromptKindQuestion.
+	Kind PromptKind
 }
 
 // PromptInputResult is the response from a text input prompt.
@@ -1998,6 +2035,11 @@ type PromptMultiSelectConfig struct {
 	// DefaultSelected contains indices of options that should be
 	// pre-selected when the prompt appears. If nil, all options are selected.
 	DefaultSelected []int
+	// Kind says what the prompt waits for. Kit sends it to the terminal
+	// as the program status when the prompt opens during a turn, so the
+	// user can see why the session stopped (see PromptKind). An empty
+	// value is the same as PromptKindQuestion.
+	Kind PromptKind
 }
 
 // PromptMultiSelectResult is the response from a multi-selection prompt.

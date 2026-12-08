@@ -367,6 +367,11 @@ type PromptRequestEvent struct {
 	Default string
 	// Placeholder is the ghost text for input prompts.
 	Placeholder string
+	// Kind says what the prompt waits for: "question" (also the meaning
+	// of the empty string), "permission" or "auth". The TUI reports it to
+	// the terminal as the program status while the prompt is open during a
+	// turn. It does not change the prompt.
+	Kind string
 	// ResponseCh receives the user's answer. The TUI must send exactly one
 	// value. The channel must be buffered (cap >= 1) so sending never
 	// blocks inside Update().
