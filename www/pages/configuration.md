@@ -50,6 +50,7 @@ stream: true
 | `presence-penalty` | float | `0.0` | Penalize present tokens (0.0–2.0) |
 | `stop-sequences` | list | — | Custom stop sequences |
 | `theme` | object or string | — | UI theme ([inline overrides or file path](/themes)) |
+| `program-status` | bool | `true` | Tell the terminal what the interactive UI does (idle, working, blocked, done, error) with [program status reports](/advanced/program-status) (OSC 7501). A terminal that does not know the sequence ignores it |
 | `prompt-templates` | bool | `true` | Enable prompt template loading |
 | `prompt-template` | string | — | Specific template to load by name |
 | `no-skills` | bool | `false` | Disable skill loading (auto-discovery and explicit) |

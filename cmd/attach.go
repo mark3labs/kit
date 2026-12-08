@@ -38,6 +38,9 @@ func sessionPickerFor(ctx context.Context, entries []daemon.SessionEntry, input 
 			Cwd:     e.Cwd,
 			Name:    e.Name,
 			Host:    e.Host,
+			State:   e.State,
+			Kind:    e.Kind,
+			Message: e.Message,
 		}
 	}
 	pick, err := ui.RunSessionPicker(ctx, view, input, title)
@@ -118,7 +121,8 @@ Inside a session, Ctrl-] is the multiplexer prefix:
 			// directory, and the session inherits the environment of the
 			// shell that asked for it. Dropped again by RunHost: a
 			// directory here names nothing on a paired host.
-			Spec: attachSpec(),
+			Spec:            attachSpec(),
+			NoProgramStatus: programStatusOff(),
 		}
 
 		if attachAll {

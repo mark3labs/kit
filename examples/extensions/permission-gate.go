@@ -54,6 +54,10 @@ func Init(api ext.API) {
 			if strings.Contains(cmd, strings.ToLower(pattern)) {
 				result := ctx.PromptConfirm(ext.PromptConfirmConfig{
 					Message: "Dangerous command detected: " + input.Command + "\n\nAllow execution?",
+					// The session waits for an approval. A terminal that
+					// knows the Program Status Protocol (OSC 7501) can
+					// show that in the tab of the session.
+					Kind: ext.PromptKindPermission,
 				})
 				if result.Cancelled || !result.Value {
 					return &ext.ToolCallResult{

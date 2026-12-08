@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/charmbracelet/log"
+
+	"github.com/mark3labs/kit/internal/osc7501"
 )
 
 // The daemon's half of the session-host link: starting supervisors,
@@ -393,6 +395,7 @@ func (t *sessionTable) adoptHostedSessions(ctx context.Context) []uint64 {
 			name:    info.Name,
 			clients: make(map[uint32]winSize),
 			modes:   newTermModes(),
+			status:  osc7501.NewTracker(),
 		}
 		if sess.started.IsZero() {
 			sess.started = time.Now()

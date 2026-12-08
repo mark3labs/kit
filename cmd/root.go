@@ -18,6 +18,7 @@ import (
 	"github.com/mark3labs/kit/internal/daemon"
 	"github.com/mark3labs/kit/internal/extensions"
 	"github.com/mark3labs/kit/internal/models"
+	"github.com/mark3labs/kit/internal/osc7501"
 	"github.com/mark3labs/kit/internal/ui"
 	"github.com/mark3labs/kit/internal/ui/commands"
 	"github.com/mark3labs/kit/internal/ui/termgfx"
@@ -559,6 +560,14 @@ func init() {
 	// choice worth making on one command line, and the other two values
 	// describe a standing preference rather than a one-off.
 	viper.SetDefault("daemon-mode", daemonModeAuto)
+
+	// `program-status` has no flag either: it is a standing preference for
+	// a terminal that does not ignore OSC 7501 as it must.
+	viper.SetDefault(programStatusKey, true)
+	// The variable is bound here, and not only by the configuration:
+	// `kit remote` does not load the configuration (see InitConfig), and
+	// its client must keep the sequences from the terminal all the same.
+	_ = viper.BindEnv(programStatusKey, programStatusEnv)
 
 	// Defaults are already set in flag definitions, no need to duplicate in viper
 
@@ -1481,6 +1490,7 @@ func runInteractiveModeBubbleTea(_ context.Context, deps runModeDeps) error {
 		EmitTerminalResize:       act.emitTerminalResize,
 		ReadTerminalCapabilities: sessionTerminalCapabilityReader(),
 		ReduceMotion:             viper.GetBool("reduce-motion"),
+		ProgramStatus:            viper.GetBool(programStatusKey),
 		EmitTurnStateChange:      act.emitTurnStateChange,
 		EmitMCPToolsReady:        act.emitMCPToolsReady,
 		ThinkingLevel:            snap.thinkingLevel,
@@ -1521,5 +1531,26 @@ func runInteractiveModeBubbleTea(_ context.Context, deps runModeDeps) error {
 	}
 
 	_, runErr := program.Run()
+	if viper.GetBool(programStatusKey) {
+		// The TUI told the terminal what it did (OSC 7501). "Done" and
+		// "error" records stay in a terminal after the program that
+		// reported them has gone, so remove them: Kit has stopped. This is
+		// here and not in the model, because it must also run when the
+		// program ends without a last Update (a cancelled context).
+		_, _ = os.Stdout.WriteString(osc7501.ClearAll)
+	}
 	return runErr
 }
+
+// programStatusKey is the configuration key that turns the program status
+// reports (OSC 7501) of the interactive UI on and off. The default is on: a
+// terminal that does not know the sequence ignores it.
+const programStatusKey = "program-status"
+
+// programStatusEnv is the environment variable for programStatusKey.
+const programStatusEnv = "KIT_PROGRAM_STATUS"
+
+// programStatusOff reports whether the user turned the program status
+// reports off. The attach client reads it too: the client is what writes to
+// the terminal of the user.
+func programStatusOff() bool { return !viper.GetBool(programStatusKey) }

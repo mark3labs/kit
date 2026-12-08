@@ -142,9 +142,10 @@ func runHostedSession(ctx context.Context) error {
 	spec := daemon.SessionSpecForCommand(cwd, os.Args[1:])
 
 	return runFollowingHostSwitches(ctx, "", daemon.AttachOptions{
-		Pick:     localPicker,
-		ForceNew: true,
-		Spec:     &spec,
+		Pick:            localPicker,
+		ForceNew:        true,
+		Spec:            &spec,
+		NoProgramStatus: programStatusOff(),
 	})
 }
 

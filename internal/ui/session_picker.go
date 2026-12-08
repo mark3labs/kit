@@ -3,13 +3,17 @@ package ui
 import (
 	"context"
 	"fmt"
+	"image/color"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
+	"github.com/mark3labs/kit/internal/osc7501"
 	"github.com/mark3labs/kit/internal/ui/style"
 )
 
@@ -30,6 +34,14 @@ type SessionEntry struct {
 	// daemon the client is connected to; the hub picker sets it so
 	// sessions from several machines can be listed together.
 	Host string
+	// State is the program status that the session reported with OSC 7501.
+	// Empty means that the session reported none.
+	State osc7501.State
+	// Kind says what a blocked session waits for.
+	Kind osc7501.Kind
+	// Message is one line from the session about its state. It is text
+	// that is not trusted: the picker shows it through osc7501.DisplayText.
+	Message string
 }
 
 // SessionPick is the outcome of the picker.
@@ -111,7 +123,9 @@ func (m *sessionPickerModel) buildItems() []PopupItem {
 		case row.isNew:
 			items = append(items, PopupItem{Label: newSessionLabel, Meta: row})
 		default:
-			haystack := strings.TrimSpace(sessionHead(row.entry) + " " + row.entry.Cwd)
+			// The status is in the haystack too, so that "blocked" finds
+			// the sessions that wait for the user.
+			haystack := strings.TrimSpace(sessionHead(row.entry) + " " + row.entry.Cwd + " " + sessionStatus(row.entry))
 			items = append(items, PopupItem{Label: haystack, Meta: row})
 		}
 	}
@@ -295,20 +309,69 @@ func (m *sessionPickerModel) renderRow(item PopupItem, innerWidth int, isCursor 
 	}
 
 	e := row.entry
-	right := sessionState(e)
+	// The right part of the row: who is on the session, and its age. A row
+	// that is too narrow for it and all of the head drops the age, and then
+	// all of it. The name is what tells two sessions apart, and the mark at
+	// its start says if a client is on the session.
+	rights := []string{sessionState(e)}
 	if !e.Started.IsZero() {
-		right += " · " + relativeTime(e.Started)
+		rights = []string{rights[0] + " · " + relativeTime(e.Started), rights[0]}
 	}
-	rightW := lipgloss.Width(right)
+	rights = append(rights, "")
+
+	// The program status goes before the client count: it is the part of
+	// the row that says if the session needs the user.
+	//
+	// The row gives its width in this order: the mark of the state, the
+	// name of the session, the name and the text of the state, the path.
+	// The status thus gets the columns that the name does not use, but not
+	// more than half of the row.
+	headW := lipgloss.Width(sessionHead(e))
+	var right, status, statusSep string
+	var rightW int
+	// fit gives the row the right part and reports whether the head then
+	// has want columns: indicator(2) + head + gap(1 or more) + right.
+	fit := func(candidate string, want int) bool {
+		right, status, statusSep = candidate, "", ""
+		if sessionStatus(e) != "" {
+			if right != "" {
+				statusSep = " · "
+			}
+			room := innerWidth - 2 - headW - 2 - lipgloss.Width(statusSep+right)
+			status = fitSessionStatus(e, min(room, innerWidth/2))
+		}
+		rightW = lipgloss.Width(status + statusSep + right)
+		return innerWidth-2-rightW-1 >= want
+	}
+	// The most of the right part that leaves all of the head. A head that
+	// is too long for the row with no right part is cut in each case: it
+	// then keeps sessionHeadMinCols columns.
+	chosen := false
+	for _, want := range []int{headW, min(headW, sessionHeadMinCols)} {
+		if chosen = slices.ContainsFunc(rights, func(candidate string) bool { return fit(candidate, want) }); chosen {
+			break
+		}
+	}
+	if !chosen {
+		fit("", 0)
+	}
 
 	// indicator(2) + head + gap(2) + path ... gap + right
-	avail := max(innerWidth-2-rightW-2, 10)
-	head := truncateRunes(sessionHead(e), avail)
+	//
+	// The name and the path are cut by columns, not by characters: a wide
+	// character is two columns, and a row that is wider than the list
+	// pushes the status out of view.
+	//
+	// A head that needs it has a gap of one column in place of two. It
+	// does not get columns that the row does not have.
+	leftW := innerWidth - 2 - rightW
+	avail := max(leftW-2, min(headW, leftW-1), 1)
+	head := ansi.Truncate(sessionHead(e), avail, "…")
 	path := ""
 	if e.Cwd != "" {
 		room := avail - lipgloss.Width(head) - 2
 		if room >= 6 {
-			path = truncateRunes(shortenPath(e.Cwd), room)
+			path = ansi.Truncate(shortenPath(e.Cwd), room, "…")
 		}
 	}
 
@@ -318,8 +381,10 @@ func (m *sessionPickerModel) renderRow(item PopupItem, innerWidth int, isCursor 
 	}
 	spacing := max(innerWidth-2-lipgloss.Width(left)-rightW, 1)
 
+	// A list that is narrower than the parts of the row that have a fixed
+	// width cuts the row at the right: a row is never wider than the list.
 	if isCursor {
-		return indicator + left + strings.Repeat(" ", spacing) + right
+		return ansi.Truncate(indicator+left+strings.Repeat(" ", spacing)+status+statusSep+right, innerWidth, "")
 	}
 
 	headStyle := lipgloss.NewStyle().Foreground(theme.Text).Background(theme.Background)
@@ -332,7 +397,102 @@ func (m *sessionPickerModel) renderRow(item PopupItem, innerWidth int, isCursor 
 	if path != "" {
 		out += mutedStyle.Render("  " + path)
 	}
-	return out + strings.Repeat(" ", spacing) + mutedStyle.Render(right)
+	out += strings.Repeat(" ", spacing)
+	if status != "" {
+		statusStyle := lipgloss.NewStyle().Foreground(sessionStatusColor(e.State, theme)).Background(theme.Background)
+		out += statusStyle.Render(status)
+	}
+	return ansi.Truncate(out+mutedStyle.Render(statusSep+right), innerWidth, "")
+}
+
+// sessionStatus is the mark and the text for the program status of a
+// session: what the session reported with OSC 7501. It is empty for a session
+// that is idle or reported nothing, so that the sessions that work or need the
+// user are the ones with a mark.
+//
+// The message comes from the program in the session, and for a remote host
+// from a different machine. It is shown as plain text with the characters
+// removed that change how text looks (see osc7501.DisplayText).
+func sessionStatus(e SessionEntry) string {
+	label := sessionStatusLabel(e.State)
+	if label == "" {
+		return ""
+	}
+	detail := strings.Join(strings.Fields(osc7501.DisplayText(e.Message)), " ")
+	if detail == "" && e.State == osc7501.StateBlocked {
+		detail = string(e.Kind)
+	}
+	if detail != "" {
+		label += ": " + detail
+	}
+	return label
+}
+
+// fitSessionStatus returns the status of a session in not more than room
+// columns: all of it, or with its text cut short, or only the mark and the
+// state, or only the mark when the row is very narrow. The mark always
+// stays: it is what tells the user that the session needs them.
+func fitSessionStatus(e SessionEntry, room int) string {
+	status, label := sessionStatus(e), sessionStatusLabel(e.State)
+	switch {
+	case lipgloss.Width(status) <= room:
+		return status
+	case room >= lipgloss.Width(label)+sessionStatusMinText:
+		return ansi.Truncate(status, room, "…")
+	case room >= lipgloss.Width(label):
+		return label
+	}
+	return sessionStatusMark(e.State)
+}
+
+// sessionHeadMinCols is the number of columns that the head of a row (the
+// mark, the name and the ID of the session) keeps before the right part of
+// the row gets columns. With fewer columns, two sessions with different names
+// look the same.
+const sessionHeadMinCols = 10
+
+// sessionStatusMinText is the smallest number of columns for the text after
+// the state (": ", some letters and "…"). With fewer columns the text is
+// left out, because two letters of it tell the user nothing.
+const sessionStatusMinText = 8
+
+// sessionStatusMark is the mark of a state, or "" for a state that the
+// picker does not show.
+func sessionStatusMark(state osc7501.State) string {
+	switch state {
+	case osc7501.StateWorking:
+		return "◐"
+	case osc7501.StateBlocked:
+		return "▲"
+	case osc7501.StateDone:
+		return "✓"
+	case osc7501.StateError:
+		return "✗"
+	}
+	return ""
+}
+
+// sessionStatusLabel is the mark and the name of a state, or "" for a state
+// that the picker does not show.
+func sessionStatusLabel(state osc7501.State) string {
+	mark := sessionStatusMark(state)
+	if mark == "" {
+		return ""
+	}
+	return mark + " " + string(state)
+}
+
+// sessionStatusColor is the colour of the status of a row.
+func sessionStatusColor(state osc7501.State, theme style.Theme) color.Color {
+	switch state {
+	case osc7501.StateBlocked:
+		return theme.Warning
+	case osc7501.StateDone:
+		return theme.Success
+	case osc7501.StateError:
+		return theme.Error
+	}
+	return theme.Info
 }
 
 // sessionHead identifies one session. A named session leads with its name;

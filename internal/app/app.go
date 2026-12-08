@@ -734,7 +734,7 @@ func (a *App) CompactConversation(customInstructions string) error {
 
 		result, err := a.opts.Kit.Compact(a.rootCtx, nil, customInstructions)
 		if err != nil {
-			a.sendEvent(CompactErrorEvent{Err: err})
+			a.sendEvent(CompactErrorEvent{Err: compactError(err)})
 			return
 		}
 		if result == nil {
@@ -796,7 +796,7 @@ func (a *App) CompactAsync(customInstructions string, onComplete func(), onError
 
 		result, err := a.opts.Kit.Compact(a.rootCtx, nil, customInstructions)
 		if err != nil {
-			a.sendEvent(CompactErrorEvent{Err: err})
+			a.sendEvent(CompactErrorEvent{Err: compactError(err)})
 			if onError != nil {
 				onError(err.Error())
 			}

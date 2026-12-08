@@ -392,6 +392,24 @@ type WidgetStyle = internalext.WidgetStyle
 // collisions across extensions (e.g. "myext:token-counter").
 type WidgetConfig = internalext.WidgetConfig
 
+// PromptKind says what an interactive prompt waits for. When a prompt opens
+// while the agent works, Kit reports the session to the terminal as blocked,
+// with this kind (Program Status Protocol, OSC 7501). Set it in the Kind
+// field of a prompt configuration.
+type PromptKind = internalext.PromptKind
+
+// PromptKindQuestion is for a prompt that asks the user for an answer. It is
+// the default.
+const PromptKindQuestion = internalext.PromptKindQuestion
+
+// PromptKindPermission is for a prompt that asks the user to approve an
+// operation, for example a tool call.
+const PromptKindPermission = internalext.PromptKindPermission
+
+// PromptKindAuth is for a prompt that asks the user for a login, a token or
+// a password.
+const PromptKindAuth = internalext.PromptKindAuth
+
 // PromptSelectConfig configures a selection prompt that presents the user
 // with a list of options to choose from.
 type PromptSelectConfig = internalext.PromptSelectConfig

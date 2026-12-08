@@ -146,6 +146,13 @@ if !result.Cancelled {
 }
 ```
 
+Each prompt config has an optional `Kind` field: `ext.PromptKindQuestion`
+(default), `ext.PromptKindPermission`, `ext.PromptKindAuth`. A prompt that
+opens during a turn blocks the turn, and Kit reports the session to the
+terminal as blocked with this kind (Program Status Protocol, OSC 7501). Set
+`Kind: ext.PromptKindPermission` on a prompt that asks for an approval. Kit
+sends the kind only, never the message.
+
 ### Overlay Dialogs
 
 Modal dialogs with optional action buttons:

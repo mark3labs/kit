@@ -1,6 +1,33 @@
 package cmd
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/spf13/viper"
+)
+
+// `kit remote` does not load the configuration: a config file that is
+// damaged must not stop a connection to a different computer. Its client
+// writes to the terminal of the user all the same, so the variable that turns
+// the program status reports off must work without the configuration.
+func TestProgramStatusVariableWorksWithoutTheConfiguration(t *testing.T) {
+	// No InitConfig here, as for `kit remote`: only what init() set.
+	if viper.ConfigFileUsed() != "" {
+		t.Skip("a different test loaded a configuration")
+	}
+	// The variable can be set where the tests run. An empty value is the
+	// same as no value, and t.Setenv puts the first value back afterwards.
+	t.Setenv(programStatusEnv, "")
+	if programStatusOff() {
+		t.Fatalf("the reports are off by default")
+	}
+	for value, off := range map[string]bool{"false": true, "0": true, "true": false, "1": false} {
+		t.Setenv(programStatusEnv, value)
+		if got := programStatusOff(); got != off {
+			t.Errorf("%s=%s: off = %v, want %v", programStatusEnv, value, got, off)
+		}
+	}
+}
 
 func TestRemoteSubcommandSelected(t *testing.T) {
 	cases := []struct {

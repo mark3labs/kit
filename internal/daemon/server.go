@@ -20,6 +20,7 @@ import (
 	"github.com/creack/pty"
 
 	"github.com/mark3labs/kit/internal/clipboard"
+	"github.com/mark3labs/kit/internal/osc7501"
 )
 
 // Serve runs the daemon until ctx is cancelled: bind the stable endpoint
@@ -215,9 +216,20 @@ type remoteSession struct {
 	// session and knows nothing about it yet.
 	modes *termModes
 
+	// status has the program status records (OSC 7501) that the child
+	// reported: it works, it waits for the user, it is done. The session
+	// list shows them, and a client that attaches gets them, because the
+	// child sends a report only when its state changes. See
+	// sendProgramStatus.
+	status *osc7501.Tracker
+
 	mu      sync.Mutex
 	name    string             // user-set display name, empty until renamed
 	clients map[uint32]winSize // attached wire ids -> last known size (0,0 = unknown)
+	// links has the statusLink of each attached client: the order of the
+	// output and the status replays to that client. A client gets a new
+	// link each time it attaches.
+	links map[uint32]*statusLink
 }
 
 // setName records a user-supplied display name.
@@ -277,6 +289,72 @@ func (t *sessionTable) sendTermModes(s *remoteSession, wire uint32) {
 	}
 }
 
+// sendProgramStatus gives one client the program status records of the
+// session, so that its terminal knows what the session does.
+//
+// The child reports a state when the state changes and not again. A client
+// that attaches later did not see the report: without this, its terminal
+// shows no state for a session that has worked for ten minutes, or that
+// waits for an answer. The session's recent output cannot help, because the
+// reports are not kept in it (see sessionHost.pump).
+//
+// The replay starts with a clear, so the terminal has exactly the records of
+// this session afterwards, and none from a session that the client showed
+// before. It goes to the asking client only.
+//
+// The session's output goes to the same client from a different goroutine
+// (see watchSession). Two things keep the terminal correct:
+//
+//   - A frame of output never ends in the middle of a report, so a frame of
+//     this replay cannot stop one.
+//   - The replay and the output go through the statusLink of the client. The
+//     terminal thus gets each report one time, in the order in which the
+//     daemon got it.
+func (t *sessionTable) sendProgramStatus(s *remoteSession, wire uint32) {
+	if s.status == nil {
+		return
+	}
+	// A client that is not attached gets no replay. The session can end,
+	// or the client can leave it, after the caller found the session.
+	link := s.attachment(wire)
+	if link == nil {
+		return
+	}
+	link.writeReplay(s.status, func(part []byte) error {
+		return t.writeAttached(wire, link, part)
+	})
+}
+
+// writeAttached sends session output, or a replay of the status records, to
+// the client of one attachment. link is that attachment. The frame is not
+// sent if the attachment is over: the client is on a different session now,
+// or it has a new replay of this session, and the frame is not for the screen
+// and the records that the client has now.
+func (t *sessionTable) writeAttached(wire uint32, link *statusLink, p []byte) error {
+	conn := t.conns.get(wire)
+	if conn == nil {
+		return errSinkClosed
+	}
+	return conn.sink.writeIf(Frame{Type: FrameData, Session: wire, Payload: p}, link.current)
+}
+
+// programStatus returns the state of the session for the session list: the
+// record that tells the user most (see osc7501.Tracker.Summary).
+func (s *remoteSession) programStatus() (state, kind, message string) {
+	if s.status == nil {
+		return "", "", ""
+	}
+	rec, ok := s.status.Summary()
+	if !ok {
+		return "", "", ""
+	}
+	message = rec.Msg
+	if message == "" {
+		message = rec.Title
+	}
+	return string(rec.State), string(rec.Kind), message
+}
+
 type winSize struct{ cols, rows int }
 
 // attachClient records a client and returns the resulting minimum size
@@ -286,6 +364,11 @@ func (s *remoteSession) attachClient(wire uint32, ws winSize) (winSize, bool) {
 	defer s.mu.Unlock()
 	prev := minSizeLocked(s.clients)
 	s.clients[wire] = ws
+	// A new attachment, also for a client that was attached already: output
+	// that was chosen for the earlier one must not come after the replay of
+	// this one.
+	s.endLinkLocked(wire)
+	s.newLinkLocked(wire)
 	next := minSizeLocked(s.clients)
 	return next, next != prev
 }
@@ -296,14 +379,52 @@ func (s *remoteSession) detachClient(wire uint32) (winSize, int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.clients, wire)
+	s.endLinkLocked(wire)
 	return minSizeLocked(s.clients), len(s.clients)
 }
 
+// endLinkLocked ends the attachment of a client. Output that the reader of
+// the session chose for it, and did not write yet, is not written.
+func (s *remoteSession) endLinkLocked(wire uint32) {
+	if link, ok := s.links[wire]; ok {
+		link.end()
+		delete(s.links, wire)
+	}
+}
+
+// endAttachments ends the attachment of each client, for a session that
+// ends. The session has no clients afterwards: its reader can read more
+// output before the child stops, and that output goes to no one.
+func (s *remoteSession) endAttachments() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for wire := range s.links {
+		s.endLinkLocked(wire)
+	}
+	clear(s.clients)
+}
+
+// newLinkLocked gives a client the link of a new attachment.
+func (s *remoteSession) newLinkLocked(wire uint32) *statusLink {
+	if s.links == nil {
+		s.links = make(map[uint32]*statusLink)
+	}
+	link := &statusLink{}
+	s.links[wire] = link
+	return link
+}
+
 // resizeClient records a client's size and returns the new minimum.
+//
+// The size of a client that is not attached is not recorded. The session
+// can end, or the client can leave it, after the caller found the session,
+// and the size would then put the client back into the session.
 func (s *remoteSession) resizeClient(wire uint32, ws winSize) winSize {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.clients[wire] = ws
+	if _, attached := s.links[wire]; attached {
+		s.clients[wire] = ws
+	}
 	return minSizeLocked(s.clients)
 }
 
@@ -324,6 +445,40 @@ func (s *remoteSession) clientIDs() []uint32 {
 		ids = append(ids, id)
 	}
 	return ids
+}
+
+// attachment returns the link of one client: the lock and the state that
+// keep the output and the status replays to that client in order. It is the
+// link that attachClient made, or nil for a client that is not attached.
+func (s *remoteSession) attachment(wire uint32) *statusLink {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.links[wire]
+}
+
+// outputTarget is one client that gets the output of a session, with the
+// attachment that the output is for.
+type outputTarget struct {
+	wire uint32
+	link *statusLink
+}
+
+// outputTargets returns the attachments that the session has now. The
+// reader of the session writes one read of output to each of them. A client
+// can detach, or attach again, before its turn comes: its link then says
+// that the output is not for it.
+//
+// The list comes from the attachments and not from the clients. A link is
+// made only by attachClient, so a link that ended is never replaced by a new
+// one here.
+func (s *remoteSession) outputTargets() []outputTarget {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	targets := make([]outputTarget, 0, len(s.links))
+	for wire, link := range s.links {
+		targets = append(targets, outputTarget{wire: wire, link: link})
+	}
+	return targets
 }
 
 // minSizeLocked computes the minimum nonzero size across clients. All-zero
@@ -489,8 +644,11 @@ func (t *sessionTable) runFrameSource(ctx context.Context, r io.Reader, wire uin
 				// over the screen, which is also the moment its terminal
 				// needs the modes the child set before it arrived. The
 				// modes go first: the repaint that follows is drawn into
-				// a terminal already in the right state.
+				// a terminal already in the right state. The program
+				// status records go with them for the same reason: the
+				// child reported each one once.
 				t.sendTermModes(sess, frame.Session)
+				t.sendProgramStatus(sess, frame.Session)
 				sess.nudgeRedraw()
 			}
 		case FrameSessionRename:
@@ -763,6 +921,12 @@ type sessionInfo struct {
 	Started string `json:"started"`
 	Cwd     string `json:"cwd,omitempty"`
 	Name    string `json:"name,omitempty"`
+	// State, Kind and Message are the program status that the session
+	// reported with OSC 7501. They are empty for a session that reported
+	// none. A client that does not know the fields ignores them.
+	State   string `json:"state,omitempty"`
+	Kind    string `json:"kind,omitempty"`
+	Message string `json:"message,omitempty"`
 }
 
 // renameSession applies a client's rename request: {id u64 BE, name}.
@@ -843,6 +1007,7 @@ func (t *sessionTable) sendSessionList(wire uint32) {
 			Name:    sess.displayName(),
 			Cwd:     t.sessionCwd(sess),
 		}
+		info.State, info.Kind, info.Message = sess.programStatus()
 		infos = append(infos, info)
 	}
 	// A stable order keeps the picker's rows from jumping between
@@ -858,11 +1023,52 @@ func (t *sessionTable) sendSessionList(wire uint32) {
 			return 0
 		}
 	})
-	payload, err := json.Marshal(infos)
+	payload, err := encodeSessionList(infos)
 	if err != nil {
 		return
 	}
 	_ = t.writeTo(Frame{Type: FrameSessionListReply, Session: wire, Payload: payload})
+}
+
+// sessionListMessageBytes is the limit for the status text of one session in
+// a session list that is too large for one frame with all of the text. The
+// picker shows less than this in a row.
+const sessionListMessageBytes = 160
+
+// encodeSessionList returns the session list as the payload of one frame.
+//
+// The status text of a session can have 2048 bytes (osc7501.MaxMsgBytes), so
+// the text of 32 sessions is larger than a frame, and a list that does not
+// go into a frame is not sent at all: the client then waits for it until its
+// time limit. The status is the part of a row that the list can do without.
+// A list that is too large has the text cut short, then has no text, and
+// then has no status at all: that is the list of a daemon that does not know
+// the status, so the status never keeps a list from the client that the
+// client got before. Each session stays in the list. A list that goes into a
+// frame has all of the status.
+func encodeSessionList(infos []sessionInfo) ([]byte, error) {
+	payload, err := json.Marshal(infos)
+	if err != nil {
+		return nil, fmt.Errorf("encode session list: %w", err)
+	}
+	smaller := []func(info *sessionInfo){
+		func(info *sessionInfo) { info.Message = osc7501.CleanText(info.Message, sessionListMessageBytes) },
+		func(info *sessionInfo) { info.Message = "" },
+		func(info *sessionInfo) { info.State, info.Kind = "", "" },
+	}
+	for _, reduce := range smaller {
+		if len(payload) <= maxPayload {
+			break
+		}
+		infos = slices.Clone(infos)
+		for i := range infos {
+			reduce(&infos[i])
+		}
+		if payload, err = json.Marshal(infos); err != nil {
+			return nil, fmt.Errorf("encode session list: %w", err)
+		}
+	}
+	return payload, nil
 }
 
 // attachSession binds a client's wire id to a logical session and answers
@@ -886,6 +1092,7 @@ func (t *sessionTable) attachSession(ctx context.Context, wire uint32, payload [
 			started: time.Now(),
 			clients: make(map[uint32]winSize),
 			modes:   newTermModes(),
+			status:  osc7501.NewTracker(),
 		}
 		// Reserve the id, but do not publish a session with an unset io.
 		// Other clients can list, attach, or send live terminal frames while
@@ -1016,7 +1223,8 @@ func (t *sessionTable) watchSession(s *remoteSession) {
 	// Session -> clients: raw child output as DATA frames fanned out to
 	// every attached client (shared view).
 	go func(sess *remoteSession) {
-		buf := make([]byte, chunkSize)
+		buf := make([]byte, outputReadSize)
+		var out statusOutput
 		for {
 			n, err := sess.io.Read(buf)
 			if n > 0 {
@@ -1027,10 +1235,36 @@ func (t *sessionTable) watchSession(s *remoteSession) {
 				if sess.modes != nil {
 					sess.modes.Feed(buf[:n])
 				}
-				for _, wire := range sess.clientIDs() {
+				// The program status reports are read on the way past
+				// too, before the output goes to the clients. A client
+				// that attaches gets the records in a replay, from a
+				// different goroutine, and its terminal must get each
+				// report one time and in order. For that:
+				//
+				//   - A frame has only complete reports. A read can end
+				//     in the middle of one, so the start of a report
+				//     waits for its end (see osc7501.Tracker.Relay).
+				//   - The frame goes through the statusLink of each
+				//     client, which leaves out reports that the client
+				//     got in a replay already.
+				//
+				// A write to one client can take a long time. A client
+				// later in the list can leave this session in that
+				// time, for a different session or for a new replay of
+				// this one. So each client is written through the link
+				// of the attachment that it has now, and a link that is
+				// over when its turn comes gets nothing.
+				if sess.status == nil {
+					out = statusOutput{live: buf[:n]}
+				} else {
+					out = readStatusOutput(sess.status, out.live, out.kept, buf[:n])
+				}
+				for _, target := range sess.outputTargets() {
 					// Write errors mean the tunnel is gone; the restart
 					// loop takes over from here.
-					_ = t.writeTo(Frame{Type: FrameData, Session: wire, Payload: buf[:n]})
+					target.link.writeOutput(out, sess.status, func(p []byte) error {
+						return t.writeAttached(target.wire, target.link, p)
+					})
 				}
 			}
 			if err != nil {
@@ -1078,6 +1312,13 @@ func (t *sessionTable) retireSession(id uint64) {
 		if logical == id {
 			wires = append(wires, wire)
 		}
+	}
+	if ok {
+		// The attachments of the session end here. Without the wire
+		// bindings, the detach of a client that goes to a different session
+		// finds nothing to end, and output of this session that its reader
+		// has not written yet would get to that client later.
+		s.endAttachments()
 	}
 	for _, wire := range wires {
 		delete(t.wireMap, wire)

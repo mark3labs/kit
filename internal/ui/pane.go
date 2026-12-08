@@ -63,6 +63,10 @@ type conversationPane struct {
 	// the turn-completion receipt. Reset when a turn begins.
 	turnToolCount int
 
+	// retryAttempt is the number of the retry that waits, or 0 when the
+	// agent does not wait for a retry. The program status report shows it.
+	retryAttempt int
+
 	// streamingBashOutput holds the current streaming bash output lines.
 	// Lines are accumulated as they arrive and displayed in the stream region.
 	streamingBashOutput []string

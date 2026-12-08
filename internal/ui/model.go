@@ -29,6 +29,7 @@ import (
 	"github.com/mark3labs/kit/internal/core"
 	"github.com/mark3labs/kit/internal/message"
 	"github.com/mark3labs/kit/internal/models"
+	"github.com/mark3labs/kit/internal/osc7501"
 	"github.com/mark3labs/kit/internal/prompts"
 	"github.com/mark3labs/kit/internal/ui/clipboard"
 	"github.com/mark3labs/kit/internal/ui/commands"
@@ -632,6 +633,11 @@ type AppModelOptions struct {
 	// effects. Liveness indicators, such as the activity spinner, still run.
 	ReduceMotion bool
 
+	// ProgramStatus makes the TUI tell the terminal what it does (idle,
+	// working, blocked, done, error) with OSC 7501 reports. A terminal that
+	// does not know the sequence ignores it. See program_status.go.
+	ProgramStatus bool
+
 	// EmitTurnStateChange fires the OnTurnStateChange extension event when
 	// the UI enters or leaves the working state. May be nil.
 	EmitTurnStateChange func(state, previous string)
@@ -1052,6 +1058,15 @@ type AppModel struct {
 	// alongside prompt; nil when no prompt is active.
 	promptResponseCh chan<- app.PromptResponse
 
+	// promptKind says what the open prompt waits for (a question, an
+	// approval, a password). The program status report uses it while the
+	// prompt blocks a turn. See program_status.go.
+	promptKind osc7501.Kind
+
+	// programStatus has the program status records (OSC 7501) that the
+	// terminal got from this TUI. See program_status.go.
+	programStatus programStatusState
+
 	// prePromptState remembers the state before the prompt overlay took
 	// over, so the model can return to it when the prompt completes.
 	prePromptState appState
@@ -1307,6 +1322,7 @@ func NewAppModel(appCtrl AppController, opts AppModelOptions) *AppModel {
 	m.emitTerminalResize = opts.EmitTerminalResize
 	m.readTerminalCapabilities = opts.ReadTerminalCapabilities
 	m.motionEnabled = !opts.ReduceMotion
+	m.programStatus.on = opts.ProgramStatus
 	m.emitTurnStateChange = opts.EmitTurnStateChange
 	m.emitMCPToolsReady = opts.EmitMCPToolsReady
 	m.extEvents = newExtEventDispatcher()
@@ -1809,6 +1825,11 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmds = append(cmds, m.root().Update(msg))
 	}
 	cmds = append(cmds, m.fxState().takePending())
+	// The program status is kept in step here for the same reason: a turn
+	// can start, stop or block down any path of update.
+	if status := m.syncProgramStatus(msg); status != nil {
+		cmds = append(cmds, status)
+	}
 	m.syncSurfaces(m.motionOn())
 	m.syncScrollbar(m.motionOn())
 	m.syncInputKind(m.motionOn())
@@ -7538,6 +7559,7 @@ func (m *AppModel) handleAppMessage(msg tea.Msg, cmds []tea.Cmd) (tea.Model, tea
 		}
 		m.prePromptState = m.state
 		m.state = statePrompt
+		m.promptKind = osc7501.KindAuth
 		// Create a custom response channel that converts PasswordPromptResponse
 		passwordResponseCh := make(chan app.PromptResponse, 1)
 		m.promptResponseCh = passwordResponseCh
@@ -7575,6 +7597,7 @@ func (m *AppModel) handleAppMessage(msg tea.Msg, cmds []tea.Cmd) (tea.Model, tea
 		}
 		m.prePromptState = m.state
 		m.state = statePrompt
+		m.promptKind = promptStatusKind(msg.Kind)
 		m.promptResponseCh = msg.ResponseCh
 
 		switch msg.PromptType {

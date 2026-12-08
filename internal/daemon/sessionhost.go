@@ -18,6 +18,8 @@ import (
 
 	"github.com/charmbracelet/log"
 	"github.com/creack/pty"
+
+	"github.com/mark3labs/kit/internal/osc7501"
 )
 
 // The session supervisor: one process per hosted session.
@@ -74,6 +76,7 @@ func RunSessionHost(ctx context.Context, configPath string) error {
 		started: time.Now(),
 		modes:   newTermModes(),
 		scroll:  newScrollback(scrollbackLimit),
+		status:  osc7501.NewTracker(),
 		done:    make(chan struct{}),
 	}
 	if err := h.start(); err != nil {
@@ -180,6 +183,13 @@ type sessionHost struct {
 	// daemon is the part that goes away.
 	modes  *termModes
 	scroll *scrollback
+	// status has the program status records (OSC 7501) that the child
+	// reported. The daemon keeps its own copy from the output that it reads;
+	// this copy is for a daemon that connects later and did not see the
+	// reports. See replayStatus.
+	status *osc7501.Tracker
+	// link keeps the output and the status replays to the daemon in order.
+	link statusLink
 
 	mu   sync.Mutex
 	name string
@@ -239,14 +249,33 @@ func (h *sessionHost) start() error {
 // watching — and a pump that stopped when the socket dropped would block
 // the child on a full PTY buffer until someone reattached.
 func (h *sessionHost) pump() {
-	buf := make([]byte, chunkSize)
+	buf := make([]byte, outputReadSize)
+	var out statusOutput
 	for {
 		n, err := h.ptmx.Read(buf)
 		if n > 0 {
 			chunk := buf[:n]
 			h.modes.Feed(chunk)
-			h.scroll.Write(chunk)
-			h.send(Frame{Type: FrameData, Payload: chunk})
+			// A program status report says what the child does NOW. One
+			// that is replayed from the scrollback says what the child did
+			// some time ago, and a terminal can tell the user about it
+			// again: a question that was answered an hour ago. So the
+			// reports go to the record set and not into the scrollback.
+			// The daemon gives the records to each client that attaches.
+			//
+			// The daemon gets all of the output. But replayStatus writes
+			// to the same link from a different goroutine, and the daemon
+			// must get each report one time and in order. For that:
+			//
+			//   - A frame has only complete reports. A read can end in
+			//     the middle of one, and a frame of the replay between
+			//     the two halves would stop it (see
+			//     osc7501.Tracker.Relay).
+			//   - The frame goes through the statusLink, which leaves
+			//     out reports that the daemon got in a replay already.
+			out = readStatusOutput(h.status, out.live, out.kept, chunk)
+			h.scroll.Write(out.kept)
+			h.link.writeOutput(out, h.status, h.toOneDaemon())
 		}
 		if err != nil {
 			h.finish()
@@ -337,6 +366,7 @@ func (h *sessionHost) serve(ctx context.Context, conn net.Conn) {
 		// makes "one driver at a time" true rather than merely intended.
 		_ = prevConn.Close()
 	}
+	h.replayStatus()
 
 	go func() {
 		defer func() {
@@ -353,6 +383,68 @@ func (h *sessionHost) serve(ctx context.Context, conn net.Conn) {
 		}()
 		h.readDaemon(ctx, conn)
 	}()
+}
+
+// replayStatus gives the program status records to a daemon that has just
+// connected.
+//
+// A daemon learns the records from the output that passes through it. A
+// daemon that adopts this session did not see the reports that came before
+// it, so it would list the session with no state until the child's next
+// report. That can be a long time: a child that waits for an answer sends
+// nothing more.
+//
+// The replay goes into the output stream, where the daemon reads reports
+// already, so the link needs no new frame. Two things keep the stream correct:
+//
+//   - A frame of the pump never ends in the middle of a report, so a frame
+//     of the replay cannot stop one.
+//   - The replay and the frames of the pump go through one statusLink. The
+//     daemon thus gets each report one time, in the order in which the host
+//     got it.
+//
+// The link is the same for each daemon that connects, one after the other. A
+// frame that is left out for one daemon is thus never lost for the next one:
+// the next daemon gets a replay of its own, and that replay has the report.
+func (h *sessionHost) replayStatus() {
+	if len(h.status.Records()) == 0 {
+		// A report that comes from now on goes out through the pump.
+		return
+	}
+	h.link.writeReplay(h.status, h.toOneDaemon())
+}
+
+// toOneDaemon returns a function that sends session output to the daemon,
+// for one write to the link: one read of output, or one replay. Such a write
+// can have more than one frame. All of them go to the daemon that is
+// connected at the first one. A daemon that connects in the middle gets none
+// of them: it gets a replay of its own, and the rest of a replay for a
+// different daemon would give it some records before the clear.
+//
+// A host with no daemon keeps its session. The function then returns an
+// error, and the next daemon gets the records and the recent output.
+func (h *sessionHost) toOneDaemon() func(p []byte) error {
+	var sink *frameSink
+	return func(p []byte) error {
+		if sink == nil {
+			h.mu.Lock()
+			sink = h.sink
+			h.mu.Unlock()
+			if sink == nil {
+				return errSinkClosed
+			}
+		}
+		// Split oversized output as send does, so one large read cannot
+		// exceed the frame length field.
+		for len(p) > 0 {
+			n := min(chunkSize, len(p))
+			if err := sink.write(Frame{Type: FrameData, Payload: p[:n]}); err != nil {
+				return err
+			}
+			p = p[n:]
+		}
+		return nil
+	}
 }
 
 // readDaemon consumes the driving daemon's frames.
@@ -407,14 +499,34 @@ func (h *sessionHost) readDaemon(ctx context.Context, r io.Reader) {
 // back immediately — this is what a client sees after a daemon restart,
 // where nothing else could have repainted it. Then the size nudge, so the
 // child itself repaints over the top with the authoritative frame.
+//
+// The program status records follow a scrollback that has a full reset:
+// see below.
 func (h *sessionHost) redraw(cols, rows int) {
 	if replay := h.modes.Replay(); len(replay) > 0 {
 		h.send(Frame{Type: FrameData, Payload: replay})
 	}
 	if recent := h.scroll.Bytes(); len(recent) > 0 {
 		h.send(Frame{Type: FrameData, Payload: recent})
+		// The scrollback has no reports, but it can have a full reset of
+		// the terminal from some time ago. The daemon and the terminal of
+		// each client read it as a reset that comes now, and remove the
+		// records that they have. The child does not report them again:
+		// one that waits for an answer sends nothing more. So the records
+		// go out again after such a scrollback.
+		if hasFullReset(recent) {
+			h.replayStatus()
+		}
 	}
 	h.sizer.nudge(h.ptmx, winSize{cols: cols, rows: rows})
+}
+
+// hasFullReset reports whether output has a full reset of the terminal (RIS),
+// as a Tracker reads it.
+func hasFullReset(output []byte) bool {
+	probe := osc7501.NewTracker()
+	probe.Feed(output)
+	return probe.Resets() > 0
 }
 
 // rename records a display name. It lives here so it survives the daemon

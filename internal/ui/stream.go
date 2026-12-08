@@ -528,6 +528,18 @@ func (s *StreamComponent) ActivityPhrase() string {
 	}
 }
 
+// ActiveToolNames returns the names of the tools that run now, in the order
+// in which they started. It gives the names only, without the arguments: the
+// program status report sends them to the terminal (see program_status.go).
+func (s *StreamComponent) ActiveToolNames() []string {
+	tools := s.activeToolList()
+	names := make([]string, 0, len(tools))
+	for _, t := range tools {
+		names = append(names, t.name)
+	}
+	return names
+}
+
 // IsSpinning reports whether the stream is currently animating, i.e. whether
 // there is live activity worth showing.
 func (s *StreamComponent) IsSpinning() bool {

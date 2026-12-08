@@ -21,6 +21,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/mark3labs/kit/internal/clipboard"
+	"github.com/mark3labs/kit/internal/osc7501"
 	"github.com/mark3labs/kit/internal/ui/termgfx"
 )
 
@@ -42,6 +43,17 @@ type SessionEntry struct {
 	// Host is the saved host name a session belongs to. Empty for the
 	// local daemon; set by the hub when several daemons are listed at once.
 	Host string
+	// State is the program status that the session reported with OSC 7501:
+	// it works, it waits for the user, it is done, it failed, or it is
+	// idle. Empty for a session that reported none, and for a daemon that
+	// does not read the reports.
+	State osc7501.State
+	// Kind says what a blocked session waits for.
+	Kind osc7501.Kind
+	// Message is one line from the session about its state. The session
+	// wrote it, and for a remote host a different machine sent it: show it
+	// as text that is not trusted (see osc7501.DisplayText).
+	Message string
 }
 
 // SessionChoice is what a picker returns.
@@ -112,6 +124,25 @@ type AttachOptions struct {
 	// its sessions from 1, so a redial that landed somewhere else would
 	// silently drop the user into a stranger's session.
 	Redial Redialer
+	// NoProgramStatus keeps all program status sequences (OSC 7501) from
+	// the terminal of this client: the reports of the session, the records
+	// that the daemon gives at attach, and the clear when a session leaves
+	// the screen. It is the program-status setting of the user, for a
+	// terminal that does not ignore the sequence as it must.
+	//
+	// The setting of the session itself is not sufficient. It stops the
+	// reports of that session only, and the session can be older than the
+	// setting or run on a different machine.
+	NoProgramStatus bool
+}
+
+// leaveSeq returns what the client writes to its terminal each time a
+// session leaves the screen (see sessionLeaveSeq).
+func (o AttachOptions) leaveSeq() string {
+	if o.NoProgramStatus {
+		return terminalResetSeq
+	}
+	return sessionLeaveSeq
 }
 
 // Redialer opens a fresh connection to a daemon. It returns the frame
@@ -159,6 +190,19 @@ type clientConn struct {
 	helloOnce sync.Once
 
 	attached atomic.Bool
+	// outMu orders the session output against the end of an attachment.
+	// The read loop holds it while it writes a frame to the terminal, and
+	// leaveSession takes it to stop the output. What the client writes
+	// after that (the mode reset, the program status clear) is thus the
+	// last word: a frame that was in flight cannot arrive after it and set
+	// a mode or a status record again.
+	outMu sync.Mutex
+	// statusFilter takes the program status sequences out of the session
+	// output (see AttachOptions.NoProgramStatus). It is nil when the
+	// terminal gets them, which is the default. outMu guards it and
+	// filtered, the buffer for its result.
+	statusFilter *osc7501.Tracker
+	filtered     []byte
 
 	endedCh   chan struct{}
 	endedOnce sync.Once
@@ -449,10 +493,8 @@ func (c *clientConn) readLoop() {
 		case FrameData:
 			// Data is dropped unless a session is attached; otherwise it
 			// would scribble over a picker that owns the screen.
-			if c.attached.Load() {
-				if _, werr := os.Stdout.Write(frame.Payload); werr != nil {
-					return
-				}
+			if werr := c.writeSessionOutput(frame.Payload); werr != nil {
+				return
 			}
 		case FrameSessionListReply, FrameSessionAttachAck, FrameSessionControlResult:
 			select {
@@ -475,6 +517,48 @@ func (c *clientConn) readLoop() {
 		}
 	}
 }
+
+// writeSessionOutput writes one frame of session output to the terminal, if
+// a session is attached.
+func (c *clientConn) writeSessionOutput(p []byte) error {
+	c.outMu.Lock()
+	defer c.outMu.Unlock()
+	if !c.attached.Load() {
+		return nil
+	}
+	if c.statusFilter != nil {
+		c.filtered = c.statusFilter.Filter(c.filtered[:0], p)
+		p = c.filtered
+	}
+	_, err := os.Stdout.Write(p)
+	return err
+}
+
+// leaveSession stops the session output. It returns after a write that was
+// in progress, so no session output reaches the terminal after it.
+func (c *clientConn) leaveSession() {
+	c.outMu.Lock()
+	c.attached.Store(false)
+	if c.statusFilter != nil {
+		// The next session is a new stream. The start of a sequence that
+		// this session did not complete is not a part of it.
+		c.statusFilter = osc7501.NewTracker()
+	}
+	c.outMu.Unlock()
+}
+
+// sessionLeaveSeq is what the client writes to its terminal each time a
+// session leaves the screen: a detach, a switch, the end of the session, a
+// lost connection.
+//
+// The mode reset is for the terminal modes that the session set. The clear
+// is for its program status records (OSC 7501). The records belong to the
+// terminal and not to the screen, and "done" and "error" records stay when
+// the program that reported them has gone. Without the clear, the terminal
+// would show the state of a session that it does not show any more. The
+// next session to attach gets its own records from the daemon (see
+// sessionTable.sendProgramStatus).
+const sessionLeaveSeq = terminalResetSeq + osc7501.ClearAll
 
 var (
 	errSessionEnded = errors.New("remote session ended")
@@ -537,8 +621,32 @@ func (c *clientConn) listSessionsWithin(ctx context.Context, timeout time.Durati
 			Cwd:     si.Cwd,
 			Name:    si.Name,
 		}
+		entries[i].State, entries[i].Kind, entries[i].Message = sessionStatus(si)
 	}
 	return entries, nil
+}
+
+// sessionStatus reads the program status of one session list row. The row
+// comes from a daemon, which can be a different machine and a different
+// build: a state or a kind that this build does not know is dropped, and the
+// message is cut to the length that the protocol permits.
+func sessionStatus(si sessionInfo) (osc7501.State, osc7501.Kind, string) {
+	state := osc7501.State(si.State)
+	switch state {
+	case osc7501.StateIdle, osc7501.StateWorking, osc7501.StateDone, osc7501.StateBlocked, osc7501.StateError:
+	default:
+		return "", "", ""
+	}
+	kind := osc7501.Kind(si.Kind)
+	switch kind {
+	case osc7501.KindPermission, osc7501.KindQuestion, osc7501.KindAuth:
+	default:
+		kind = ""
+	}
+	if state != osc7501.StateBlocked {
+		kind = ""
+	}
+	return state, kind, osc7501.CleanText(si.Message, osc7501.MaxMsgBytes)
 }
 
 // greet announces this client to the daemon and waits briefly for the
@@ -875,6 +983,9 @@ func (r clientRun) survives() bool {
 // disturbing the screen.
 func runClientSession(ctx context.Context, rw io.ReadWriter, opts AttachOptions, localTerm TerminalInfo) (run clientRun, err error) {
 	conn := newClientConn(rw)
+	if opts.NoProgramStatus {
+		conn.statusFilter = osc7501.NewTracker()
+	}
 	conn.terminal = localTerm
 	run.terminal = localTerm
 	go conn.readLoop()
@@ -1176,13 +1287,15 @@ func runAttached(ctx context.Context, conn *clientConn, opts AttachOptions) (att
 		return attachOutcome{}, fmt.Errorf("daemon: raw mode: %w", err)
 	}
 	restore := func() {
-		_, _ = os.Stdout.WriteString(terminalResetSeq)
+		_, _ = os.Stdout.WriteString(opts.leaveSeq())
 		_ = term.Restore(stdinFD, oldState)
 	}
 	defer restore()
 
 	conn.attached.Store(true)
-	defer conn.attached.Store(false)
+	// Runs before restore: the session output stops, and only then does
+	// the client write its last word to the terminal.
+	defer conn.leaveSession()
 
 	done := make(chan struct{})
 	var once sync.Once

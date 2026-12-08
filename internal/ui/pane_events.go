@@ -18,6 +18,18 @@ import (
 func (m *AppModel) applyPaneEvent(msg app.Event) tea.Cmd {
 	var cmds []tea.Cmd
 
+	// A retry waits until the agent gives output again or the turn ends.
+	// The spinner event says nothing about that.
+	switch msg := msg.(type) {
+	case app.RetryEvent:
+		m.retryAttempt = max(msg.Attempt, 1)
+	case app.StepResumeEvent:
+		m.retryAttempt = max(msg.Resume, 1)
+	case app.SpinnerEvent:
+	default:
+		m.retryAttempt = 0
+	}
+
 	switch msg := msg.(type) {
 	case app.SpinnerEvent:
 		if m.stream != nil {
