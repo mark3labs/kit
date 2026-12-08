@@ -4,6 +4,7 @@
 
 - [Code Mode](https://go-kit.dev/advanced/code-mode) - Let the model write a JavaScript program that calls Kit's tools, so intermediate results do not fill the context.
 - [JSON Output](https://go-kit.dev/advanced/json-output) - Machine-readable JSON output for scripting and automation.
+- [Program Status](https://go-kit.dev/advanced/program-status) - Kit tells the terminal if it works, waits for you, is done or failed, with the Program Status Protocol (OSC 7501).
 - [Remote Sessions](https://go-kit.dev/advanced/remote-sessions) - Run Kit in detachable sessions — on this machine, or on another over an end-to-end encrypted iroh connection.
 - [Subagents](https://go-kit.dev/advanced/subagents) - Multi-agent orchestration with Kit subagents.
 - [Testing with tmux](https://go-kit.dev/advanced/testing) - Test Kit's TUI non-interactively using tmux.

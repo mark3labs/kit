@@ -6,7 +6,7 @@
 <title>Remote Sessions | Kit</title>
 <meta name="description" content="Run Kit in detachable sessions — on this machine, or on another over an end-to-end encrypted iroh connection.">
 <link rel="stylesheet" href="/assets/index-D6d1s1_d.css">
-<script type="module" src="/assets/index-BtbhtVFg.js"></script>
+<script type="module" src="/assets/index-BK4dikzZ.js"></script>
 <link rel="canonical" href="https://go-kit.dev/advanced/remote-sessions" />
 <meta name="theme-color" content="#e03030" />
 <meta property="og:type" content="article" />
@@ -203,6 +203,12 @@ is eight seconds total rather than eight per host). `kit attach --new` and
 When nothing is live anywhere — no local sessions and no reachable remote
 ones — `kit attach` skips the picker entirely and starts a new session,
 which opens the working-directory picker.
+
+Each row of the picker shows what its session does, when the session is not
+idle: `◐ working`, `▲ blocked` (it waits for you), `✓ done` or `✗ error`.
+The session reports this with the Program Status Protocol, and a terminal
+that knows the protocol gets the same state when you attach. See
+[Program Status](/advanced/program-status#sessions).
 
 `kit attach --all` lists the same sessions, with one difference: it draws
 the picker *before* connecting anywhere, so choosing a remote session does

@@ -688,6 +688,13 @@ name := ctx.PromptInput(ext.PromptInputConfig{
 `Indices` (their zero-based positions), so you can map back to your own data
 without string matching.
 
+Each prompt configuration has an optional `Kind` field:
+`ext.PromptKindQuestion` (the default), `ext.PromptKindPermission` or
+`ext.PromptKindAuth`. A prompt that opens during a turn stops the turn, and
+Kit reports the session to the terminal as blocked with this kind. Set
+`ext.PromptKindPermission` on a prompt that asks for an approval. See
+[Program Status](/advanced/program-status#extensions).
+
 ## Options
 
 Register configurable extension options:

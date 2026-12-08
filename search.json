@@ -2,7 +2,7 @@
   "version": 1,
   "generator": "tome",
   "site": "Kit",
-  "totalPages": 27,
+  "totalPages": 28,
   "searchEndpoint": "/pagefind/pagefind.js",
   "pages": [
     {
@@ -43,6 +43,22 @@
       "wordCount": 395
     },
     {
+      "id": "advanced/program-status",
+      "url": "https://go-kit.dev/advanced/program-status",
+      "title": "Program Status",
+      "description": "Kit tells the terminal if it works, waits for you, is done or failed, with the Program Status Protocol (OSC 7501).",
+      "headings": [
+        "What Kit reports",
+        "What the text contains",
+        "Sessions",
+        "Terminal multiplexers",
+        "Turn it off",
+        "Extensions"
+      ],
+      "tags": [],
+      "wordCount": 1206
+    },
+    {
       "id": "advanced/remote-sessions",
       "url": "https://go-kit.dev/advanced/remote-sessions",
       "title": "Remote Sessions",
@@ -64,7 +80,7 @@
         "Troubleshooting"
       ],
       "tags": [],
-      "wordCount": 3839
+      "wordCount": 3894
     },
     {
       "id": "advanced/subagents",
@@ -188,7 +204,7 @@
         "Preferences persistence"
       ],
       "tags": [],
-      "wordCount": 2317
+      "wordCount": 2354
     },
     {
       "id": "development",
@@ -260,7 +276,7 @@
         "Model pricing"
       ],
       "tags": [],
-      "wordCount": 5568
+      "wordCount": 5618
     },
     {
       "id": "extensions/examples",

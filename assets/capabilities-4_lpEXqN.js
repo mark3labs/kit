@@ -795,6 +795,12 @@ goroutine until the user answers, and each returns a result struct whose
 <p><code>PromptMultiSelect</code> returns both <code>Values</code> (the selected option text) and
 <code>Indices</code> (their zero-based positions), so you can map back to your own data
 without string matching.</p>
+<p>Each prompt configuration has an optional <code>Kind</code> field:
+<code>ext.PromptKindQuestion</code> (the default), <code>ext.PromptKindPermission</code> or
+<code>ext.PromptKindAuth</code>. A prompt that opens during a turn stops the turn, and
+Kit reports the session to the terminal as blocked with this kind. Set
+<code>ext.PromptKindPermission</code> on a prompt that asks for an approval. See
+<a href="/advanced/program-status#extensions">Program Status</a>.</p>
 <h2 id="options"><a class="heading-anchor" aria-hidden="" tabindex="-1" href="#options"><span class="icon icon-link"></span></a>Options</h2>
 <p>Register configurable extension options:</p>
 <pre class="shiki shiki-themes github-light github-dark" style="background-color:#fff;--shiki-dark-bg:#24292e;color:#24292e;--shiki-dark:#e1e4e8" tabindex="0"><code><span class="line"><span style="color:#24292E;--shiki-dark:#E1E4E8">api.</span><span style="color:#6F42C1;--shiki-dark:#B392F0">RegisterOption</span><span style="color:#24292E;--shiki-dark:#E1E4E8">(</span><span style="color:#6F42C1;--shiki-dark:#B392F0">ext</span><span style="color:#24292E;--shiki-dark:#E1E4E8">.</span><span style="color:#6F42C1;--shiki-dark:#B392F0">OptionDef</span><span style="color:#24292E;--shiki-dark:#E1E4E8">{</span></span>
@@ -1834,6 +1840,13 @@ name := ctx.PromptInput(ext.PromptInputConfig{
 \`PromptMultiSelect\` returns both \`Values\` (the selected option text) and
 \`Indices\` (their zero-based positions), so you can map back to your own data
 without string matching.
+
+Each prompt configuration has an optional \`Kind\` field:
+\`ext.PromptKindQuestion\` (the default), \`ext.PromptKindPermission\` or
+\`ext.PromptKindAuth\`. A prompt that opens during a turn stops the turn, and
+Kit reports the session to the terminal as blocked with this kind. Set
+\`ext.PromptKindPermission\` on a prompt that asks for an approval. See
+[Program Status](/advanced/program-status#extensions).
 
 ## Options
 

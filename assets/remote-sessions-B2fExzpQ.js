@@ -230,6 +230,11 @@ is eight seconds total rather than eight per host). <code>kit attach --new</code
 <p>When nothing is live anywhere — no local sessions and no reachable remote
 ones — <code>kit attach</code> skips the picker entirely and starts a new session,
 which opens the working-directory picker.</p>
+<p>Each row of the picker shows what its session does, when the session is not
+idle: <code>◐ working</code>, <code>▲ blocked</code> (it waits for you), <code>✓ done</code> or <code>✗ error</code>.
+The session reports this with the Program Status Protocol, and a terminal
+that knows the protocol gets the same state when you attach. See
+<a href="/advanced/program-status#sessions">Program Status</a>.</p>
 <p><code>kit attach --all</code> lists the same sessions, with one difference: it draws
 the picker <em>before</em> connecting anywhere, so choosing a remote session does
 not start a local daemon you were not going to use. Plain <code>kit attach</code>
@@ -731,6 +736,12 @@ is eight seconds total rather than eight per host). \`kit attach --new\` and
 When nothing is live anywhere — no local sessions and no reachable remote
 ones — \`kit attach\` skips the picker entirely and starts a new session,
 which opens the working-directory picker.
+
+Each row of the picker shows what its session does, when the session is not
+idle: \`◐ working\`, \`▲ blocked\` (it waits for you), \`✓ done\` or \`✗ error\`.
+The session reports this with the Program Status Protocol, and a terminal
+that knows the protocol gets the same state when you attach. See
+[Program Status](/advanced/program-status#sessions).
 
 \`kit attach --all\` lists the same sessions, with one difference: it draws
 the picker *before* connecting anywhere, so choosing a remote session does
