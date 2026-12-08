@@ -150,3 +150,31 @@ func (tm *TreeManager) reserveRewrite() (func(), error) {
 		lockTable.Unlock()
 	}, nil
 }
+
+// isSessionLocked reports whether path is currently held open by this process
+// or by another process via its advisory .lock file.
+func isSessionLocked(path string) bool {
+	clean := filepath.Clean(path)
+
+	// Hold lockTable across the probe so an in-process opener cannot observe
+	// our transient flock and falsely report another-process contention.
+	// lockFileExclusive is non-blocking, so holding lockTable risks no deadlock.
+	lockTable.Lock()
+	defer lockTable.Unlock()
+
+	if _, inProcess := lockTable.entries[clean]; inProcess || lockTable.rewriting[clean] {
+		return true
+	}
+
+	f, err := os.OpenFile(path+".lock", os.O_RDWR, 0o600)
+	if err != nil {
+		return !os.IsNotExist(err)
+	}
+	defer func() { _ = f.Close() }()
+
+	if err := lockFileExclusive(f); err != nil {
+		return true
+	}
+	unlockFile(f)
+	return false
+}
