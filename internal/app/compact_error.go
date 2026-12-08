@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"charm.land/fantasy"
 
@@ -54,11 +55,14 @@ func providerErrorClass(err error, providerErr *fantasy.ProviderError) error {
 	switch {
 	case providerErr.IsContextTooLarge(), code == http.StatusRequestEntityTooLarge:
 		return kit.ErrContextOverflow
-	case code == http.StatusTooManyRequests:
+	case code == http.StatusTooManyRequests, rateLimitType(providerErr.ErrorType):
 		return kit.ErrRateLimit
 	case providerErr.AuthError, code == http.StatusUnauthorized, code == http.StatusForbidden:
 		return kit.ErrAuth
 	case providerErr.TransientError, code >= http.StatusInternalServerError:
+		// The rate limit comes before this case: an error in a stream has
+		// no status, and the flag for a temporary failure is also set for
+		// a rate limit there.
 		return kit.ErrProviderUnavailable
 	}
 	fromText := textClass(err)
@@ -69,6 +73,15 @@ func providerErrorClass(err error, providerErr *fantasy.ProviderError) error {
 		return kit.ErrInvalidRequest
 	}
 	return fromText
+}
+
+// rateLimitType reports whether the name that a provider gives to a failure
+// is the name of a rate limit, for example "rate_limit_error",
+// "rate_limit_exceeded" or "RESOURCE_EXHAUSTED". The name is a short
+// identifier from the answer, not text for a person.
+func rateLimitType(errorType string) bool {
+	name := strings.ToLower(errorType)
+	return strings.Contains(name, "rate_limit") || name == "resource_exhausted"
 }
 
 // textClass returns the class that the SDK finds in the text of an error, or

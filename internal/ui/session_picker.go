@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"image/color"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -309,9 +310,9 @@ func (m *sessionPickerModel) renderRow(item PopupItem, innerWidth int, isCursor 
 
 	e := row.entry
 	// The right part of the row: who is on the session, and its age. A row
-	// that is too narrow for it and the name drops the age, and then all of
-	// it. The name is what tells two sessions apart, and the mark at its
-	// start says if a client is on the session.
+	// that is too narrow for it and all of the head drops the age, and then
+	// all of it. The name is what tells two sessions apart, and the mark at
+	// its start says if a client is on the session.
 	rights := []string{sessionState(e)}
 	if !e.Started.IsZero() {
 		rights = []string{rights[0] + " · " + relativeTime(e.Started), rights[0]}
@@ -328,8 +329,10 @@ func (m *sessionPickerModel) renderRow(item PopupItem, innerWidth int, isCursor 
 	headW := lipgloss.Width(sessionHead(e))
 	var right, status, statusSep string
 	var rightW int
-	for _, right = range rights {
-		status, statusSep = "", ""
+	// fit gives the row the right part and reports whether the head then
+	// has want columns: indicator(2) + head + gap(1 or more) + right.
+	fit := func(candidate string, want int) bool {
+		right, status, statusSep = candidate, "", ""
 		if sessionStatus(e) != "" {
 			if right != "" {
 				statusSep = " · "
@@ -338,10 +341,19 @@ func (m *sessionPickerModel) renderRow(item PopupItem, innerWidth int, isCursor 
 			status = fitSessionStatus(e, min(room, innerWidth/2))
 		}
 		rightW = lipgloss.Width(status + statusSep + right)
-		// indicator(2) + head + gap(1 or more) + right
-		if innerWidth-2-rightW-1 >= min(headW, sessionHeadMinCols) {
+		return innerWidth-2-rightW-1 >= want
+	}
+	// The most of the right part that leaves all of the head. A head that
+	// is too long for the row with no right part is cut in each case: it
+	// then keeps sessionHeadMinCols columns.
+	chosen := false
+	for _, want := range []int{headW, min(headW, sessionHeadMinCols)} {
+		if chosen = slices.ContainsFunc(rights, func(candidate string) bool { return fit(candidate, want) }); chosen {
 			break
 		}
+	}
+	if !chosen {
+		fit("", 0)
 	}
 
 	// indicator(2) + head + gap(2) + path ... gap + right
@@ -350,11 +362,10 @@ func (m *sessionPickerModel) renderRow(item PopupItem, innerWidth int, isCursor 
 	// character is two columns, and a row that is wider than the list
 	// pushes the status out of view.
 	//
-	// The head keeps sessionHeadMinCols columns in a narrow row, with a gap
-	// of one column in place of two. It does not keep columns that the row
-	// does not have.
+	// A head that needs it has a gap of one column in place of two. It
+	// does not get columns that the row does not have.
 	leftW := innerWidth - 2 - rightW
-	avail := max(leftW-2, min(sessionHeadMinCols, leftW-1), 1)
+	avail := max(leftW-2, min(headW, leftW-1), 1)
 	head := ansi.Truncate(sessionHead(e), avail, "…")
 	path := ""
 	if e.Cwd != "" {

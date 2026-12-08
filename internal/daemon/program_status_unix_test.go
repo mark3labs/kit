@@ -97,6 +97,35 @@ func readData(t *testing.T, daemon net.Conn) []byte {
 	return frame.Payload
 }
 
+// firstDaemon gives the host a daemon that only keeps what it gets, and
+// returns a function that waits until the host sent it output that ends with
+// want. The pump is then done with that output. A test that connects a
+// daemon after it needs this: the scrollback has the output before the pump
+// sends it, and a daemon that connects between the two can get the output
+// before its replay or after it.
+func firstDaemon(t *testing.T, h *sessionHost) (await func(want string)) {
+	t.Helper()
+	first := &sharedBuffer{}
+	h.mu.Lock()
+	h.sink = newFrameSink(first)
+	h.mu.Unlock()
+	return func(want string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for !strings.HasSuffix(first.data(t), want) {
+			if time.Now().After(deadline) {
+				t.Fatalf("the first daemon got %q, want output that ends with %q", first.data(t), want)
+			}
+			time.Sleep(time.Millisecond)
+		}
+		// The pump holds the link until its write is complete.
+		func() {
+			h.link.mu.Lock()
+			defer h.link.mu.Unlock()
+		}()
+	}
+}
+
 // dataFrom reads the frames that the host sends, in the background, and
 // returns a function that gives the payloads of the data frames so far. A
 // write of the host waits for a read of the daemon, so a test that must do
@@ -152,11 +181,13 @@ func withoutReports(output []byte) string {
 // the record set, and a daemon that connects gets the records.
 func TestSessionHostKeepsReportsOutOfTheScrollback(t *testing.T) {
 	h, tty, daemon, server := ptySessionHost(t)
+	forwarded := firstDaemon(t, h)
 
 	if _, err := tty.Write([]byte("before " + osc7501.Encode(statusWorking) + "middle " + osc7501.Encode(statusBlocked) + "after")); err != nil {
 		t.Fatalf("write child output: %v", err)
 	}
 	awaitScrollback(t, h, "after")
+	forwarded("after")
 	if got := string(h.scroll.Bytes()); got != "before middle after" {
 		t.Fatalf("scrollback = %q, want the text with no reports", got)
 	}
@@ -165,7 +196,7 @@ func TestSessionHostKeepsReportsOutOfTheScrollback(t *testing.T) {
 		t.Fatalf("the host has %+v, want the last report", root)
 	}
 
-	// A daemon connects. It did not see the reports.
+	// A different daemon connects. It did not see the reports.
 	go h.serve(t.Context(), server)
 	if frame, err := ReadFrame(daemon); err != nil || frame.Type != FrameHello {
 		t.Fatalf("first frame = %#x (%v), want the hello", frame.Type, err)
@@ -350,7 +381,7 @@ func TestSessionHostDoesNotSendAReportASecondTimeAfterAReplay(t *testing.T) {
 			}
 			time.Sleep(time.Millisecond)
 		}
-		h.link.writeReplayLocked(h.status, h.sendData)
+		h.link.writeReplayLocked(h.status, h.toOneDaemon())
 	}()
 
 	got := awaitData(t, data, func(got []byte) bool { return strings.HasSuffix(withoutReports(got), " two") })
@@ -382,8 +413,11 @@ func TestSessionHostGivesTheRecordsAgainAfterAScrollbackWithAFullReset(t *testin
 	}
 	blocked := osc7501.Encode(statusBlocked)
 	replay := osc7501.ClearAll + blocked
-	write("first screen" + blocked + "question")
-	awaitScrollback(t, h, "question")
+	// What the child wrote before a daemon connected. It does not come
+	// through the PTY: the pump would then have output to send at the
+	// moment when the daemon connects, before the replay or after it.
+	h.status.Feed([]byte(blocked))
+	h.scroll.Write([]byte("first screenquestion"))
 
 	// A daemon connects and learns the records. learned gets all that the
 	// daemon gets, in order.
@@ -424,5 +458,54 @@ func TestSessionHostGivesTheRecordsAgainAfterAScrollbackWithAFullReset(t *testin
 	}
 	if got, want := learned.Records(), h.status.Records(); !slices.Equal(got, want) || len(got) != 1 {
 		t.Fatalf("after the redraw the daemon has %+v, the host has %+v", got, want)
+	}
+}
+
+// hookWriter is a connection that runs a function after its first write.
+type hookWriter struct {
+	sharedBuffer
+	once  sync.Once
+	after func()
+}
+
+func (w *hookWriter) Write(p []byte) (int, error) {
+	n, err := w.sharedBuffer.Write(p)
+	w.once.Do(w.after)
+	return n, err
+}
+
+// A replay can have more than one frame, and a different daemon can connect
+// between two of them. That daemon gets a replay of its own. The rest of
+// the replay for the first daemon must not go to it: it would have some
+// records before its clear.
+func TestSessionHostSendsAllOfAReplayToOneDaemon(t *testing.T) {
+	h, _, _, _ := ptySessionHost(t)
+	text := strings.Repeat("x", osc7501.MaxMsgBytes)
+	for i := range osc7501.MaxRecords {
+		h.status.Feed([]byte(osc7501.Encode(osc7501.Report{State: osc7501.StateWorking, ID: fmt.Sprintf("job/%d", i), Msg: text})))
+	}
+	parts, _ := h.status.Replay(chunkSize)
+	if len(parts) < 2 {
+		t.Fatalf("the replay has %d parts, want more than one", len(parts))
+	}
+
+	// The second daemon connects when the first one has one part.
+	second := &sharedBuffer{}
+	first := &hookWriter{after: func() {
+		h.mu.Lock()
+		h.sink = newFrameSink(second)
+		h.mu.Unlock()
+	}}
+	h.mu.Lock()
+	h.sink = newFrameSink(first)
+	h.mu.Unlock()
+
+	h.replayStatus()
+
+	if got := second.data(t); got != "" {
+		t.Fatalf("the second daemon got %d bytes of the replay for the first one", len(got))
+	}
+	if got, want := first.data(t), string(bytes.Join(parts, nil)); got != want {
+		t.Fatalf("the first daemon got %d bytes, want all %d bytes of the replay", len(got), len(want))
 	}
 }

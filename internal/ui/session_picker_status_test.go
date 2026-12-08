@@ -176,8 +176,9 @@ func TestSessionPickerRowWithWideTextFitsItsWidth(t *testing.T) {
 
 // In a narrow list, the right part of a row (the clients, the age) takes
 // the columns of the name, and two sessions with different names then look
-// the same. The name is what tells them apart, so the age goes first, then
-// the clients. The mark of the state stays.
+// the same. The name is what tells them apart, so a row that does not have
+// room for all of the head drops the age, then the clients. The mark of the
+// state stays.
 func TestSessionPickerNarrowRowKeepsTheName(t *testing.T) {
 	m := newSessionPickerModel(nil, "Live sessions")
 	started := time.Now().Add(-3 * time.Hour)
@@ -185,31 +186,56 @@ func TestSessionPickerNarrowRowKeepsTheName(t *testing.T) {
 		return SessionEntry{ID: id, Name: name, Clients: 2, Started: started, State: osc7501.StateBlocked, Kind: osc7501.KindPermission}
 	}
 	row := func(e SessionEntry, width int) string {
-		return stripAnsi(m.renderRow(PopupItem{Meta: pickerRow{entry: e, selectable: true}}, width, false))
+		t.Helper()
+		got := stripAnsi(m.renderRow(PopupItem{Meta: pickerRow{entry: e, selectable: true}}, width, false))
+		if w := lipgloss.Width(got); w > width {
+			t.Errorf("the row has %d columns, want %d at most: %q", w, width, got)
+		}
+		if mark := sessionStatusMark(e.State); !strings.Contains(got, mark) {
+			t.Errorf("the row is %q, want the mark %q", got, mark)
+		}
+		return got
 	}
-	mark := sessionStatusMark(osc7501.StateBlocked)
+	has := func(got string, parts ...string) bool {
+		for _, part := range parts {
+			if !strings.Contains(got, part) {
+				return false
+			}
+		}
+		return true
+	}
 
 	// A list of 24 columns: the list of a terminal with 36 columns.
-	api, web := row(entry(3, "api-server"), 24), row(entry(4, "web-client"), 24)
-	for name, got := range map[string]string{"api-server (3)": api, "web-client (4)": web} {
-		if !strings.Contains(got, name) || !strings.Contains(got, mark) {
-			t.Errorf("the row is %q, want the name %q and the mark %q", got, name, mark)
+	for _, e := range []SessionEntry{entry(3, "api-server"), entry(4, "web-client")} {
+		if got := row(e, 24); !has(got, sessionHead(e)) {
+			t.Errorf("the row is %q, want all of the head %q", got, sessionHead(e))
 		}
-		if w := lipgloss.Width(got); w > 24 {
-			t.Errorf("the row has %d columns, want 24 at most: %q", w, got)
+	}
+	// Two names that are different only at the end, with no age. The row
+	// has room for ten columns of the head and the clients, and the two
+	// rows would then be the same. All of the head comes first.
+	api, web := entry(3, "project-api"), entry(4, "project-web")
+	api.Started, web.Started = time.Time{}, time.Time{}
+	for _, e := range []SessionEntry{api, web} {
+		if got := row(e, 28); !has(got, sessionHead(e)) || has(got, "clients") {
+			t.Errorf("the row is %q, want all of the head %q and no clients", got, sessionHead(e))
 		}
 	}
 
 	// The age goes before the clients.
-	if got := row(entry(3, "api-server"), 28); !strings.Contains(got, "2 clients") || strings.Contains(got, "3h") || !strings.Contains(got, "api-serv") {
+	if got := row(entry(3, "api-server"), 34); !has(got, "api-server (3)", "2 clients") || has(got, "3h") {
 		t.Errorf("the row is %q, want the name, the clients and no age", got)
 	}
-	// A short name leaves room for all of the right part.
-	if got := row(entry(3, "api"), 30); !strings.Contains(got, "api (3)") || !strings.Contains(got, "2 clients · 3h") {
-		t.Errorf("the row is %q, want the name, the clients and the age", got)
-	}
 	// A row with room has all of the right part.
-	if got := row(entry(3, "api-server"), 74); !strings.Contains(got, "2 clients · 3h") || !strings.Contains(got, "api-server (3)") {
-		t.Errorf("the row is %q, want the name, the clients and the age", got)
+	for _, width := range []int{37, 74} {
+		if got := row(entry(3, "api-server"), width); !has(got, "api-server (3)", "2 clients · 3h") {
+			t.Errorf("width %d: the row is %q, want the name, the clients and the age", width, got)
+		}
+	}
+	// A head that is too long for the row is cut, and the row then has the
+	// right part: it keeps ten columns of the head.
+	long := entry(3, strings.Repeat("long-name-", 8))
+	if got := row(long, 60); !has(got, "● long-name-", "…", "2 clients · 3h") {
+		t.Errorf("the row is %q, want the start of the name, the clients and the age", got)
 	}
 }

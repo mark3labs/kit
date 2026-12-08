@@ -275,7 +275,7 @@ func (h *sessionHost) pump() {
 			//     out reports that the daemon got in a replay already.
 			out = readStatusOutput(h.status, out.live, out.kept, chunk)
 			h.scroll.Write(out.kept)
-			h.link.writeOutput(out, h.status, h.sendData)
+			h.link.writeOutput(out, h.status, h.toOneDaemon())
 		}
 		if err != nil {
 			h.finish()
@@ -411,15 +411,40 @@ func (h *sessionHost) replayStatus() {
 		// A report that comes from now on goes out through the pump.
 		return
 	}
-	h.link.writeReplay(h.status, h.sendData)
+	h.link.writeReplay(h.status, h.toOneDaemon())
 }
 
-// sendData sends session output to the daemon. It has no error to return: a
-// host with no daemon keeps its session, and the next daemon gets the
-// records and the recent output again.
-func (h *sessionHost) sendData(p []byte) error {
-	h.send(Frame{Type: FrameData, Payload: p})
-	return nil
+// toOneDaemon returns a function that sends session output to the daemon,
+// for one write to the link: one read of output, or one replay. Such a write
+// can have more than one frame. All of them go to the daemon that is
+// connected at the first one. A daemon that connects in the middle gets none
+// of them: it gets a replay of its own, and the rest of a replay for a
+// different daemon would give it some records before the clear.
+//
+// A host with no daemon keeps its session. The function then returns an
+// error, and the next daemon gets the records and the recent output.
+func (h *sessionHost) toOneDaemon() func(p []byte) error {
+	var sink *frameSink
+	return func(p []byte) error {
+		if sink == nil {
+			h.mu.Lock()
+			sink = h.sink
+			h.mu.Unlock()
+			if sink == nil {
+				return errSinkClosed
+			}
+		}
+		// Split oversized output as send does, so one large read cannot
+		// exceed the frame length field.
+		for len(p) > 0 {
+			n := min(chunkSize, len(p))
+			if err := sink.write(Frame{Type: FrameData, Payload: p[:n]}); err != nil {
+				return err
+			}
+			p = p[n:]
+		}
+		return nil
+	}
 }
 
 // readDaemon consumes the driving daemon's frames.

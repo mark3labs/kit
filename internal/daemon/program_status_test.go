@@ -470,25 +470,73 @@ func TestProgramStatusFullResetAfterAReplayGivesTheRecordsAgain(t *testing.T) {
 func TestSessionOutputForAnAttachmentThatIsOverIsNotWritten(t *testing.T) {
 	ws := newWatchedSession(t, statusWorking)
 	blocked := osc7501.Encode(statusBlocked)
+	old := ws.sess.statusLink(ws.wire)
+	conn := ws.table.conns.get(ws.wire)
 
-	// The reader cannot write to the client now.
-	ws.whileLinkHeld(func(*statusLink) {
+	func() {
+		// The connection of the client is busy: the reader cannot write.
+		conn.sink.mu.Lock()
+		defer conn.sink.mu.Unlock()
 		ws.write(t, "old "+blocked)
-		ws.awaitRecord(t, "", osc7501.StateBlocked)
-		// The reader has the report. It now chooses its clients and waits
-		// for the link.
-		time.Sleep(20 * time.Millisecond)
+		// The reader holds the link of the client while it waits for the
+		// connection, and it takes the link only after it chose its
+		// clients. So when the link is held, the output is on its way to
+		// the attachment that the client has now.
+		deadline := time.Now().Add(5 * time.Second)
+		for old.mu.TryLock() {
+			old.mu.Unlock()
+			if time.Now().After(deadline) {
+				t.Fatal("the reader of the session did not start to write the output")
+			}
+			time.Sleep(time.Millisecond)
+		}
 
-		// The client leaves the session, comes back and gets a replay.
+		// The client leaves the session and comes back.
 		ws.sess.detachClient(ws.wire)
 		ws.sess.attachClient(ws.wire, winSize{80, 24})
-		ws.table.sendProgramStatus(ws.sess, ws.wire)
-	})
+	}()
 
-	// Output that comes now is for the new attachment. The reader writes
-	// it after it is done with the old output.
+	// The client gets a replay for its new attachment, and then the output
+	// that comes now. The reader reads that output when it is done with the
+	// old output.
+	ws.table.sendProgramStatus(ws.sess, ws.wire)
 	ws.write(t, " new")
 	ws.await(t, osc7501.ClearAll+blocked+" new")
+}
+
+// A session that ends removes the wire bindings of its clients. The detach
+// of a client that goes to a different session at that moment then finds
+// nothing to end. So the session ends its attachments itself: output that
+// its reader has not written yet must not get to the client later.
+func TestSessionThatEndsEndsItsAttachments(t *testing.T) {
+	ws := newWatchedSession(t, statusWorking)
+	ws.table.mu.Lock()
+	ws.table.wireMap[ws.wire] = ws.sess.id
+	ws.table.mu.Unlock()
+	link := ws.sess.statusLink(ws.wire)
+
+	// The fixture has a table that closes, which keeps its sessions. This
+	// table runs, so the session can end.
+	ws.table.closing.Store(false)
+	ws.table.retireSession(ws.sess.id)
+
+	if link.current() {
+		t.Fatal("the attachment of the client is not over")
+	}
+	// The reader had this output for the client. The client has the
+	// goodbye of the session, and gets nothing after it.
+	size := func() int {
+		ws.buf.mu.Lock()
+		defer ws.buf.mu.Unlock()
+		return ws.buf.buf.Len()
+	}
+	before := size()
+	link.writeOutput(statusOutput{live: []byte("late output")}, ws.sess.status, func(p []byte) error {
+		return ws.table.writeAttached(ws.wire, link, p)
+	})
+	if after := size(); after != before {
+		t.Fatalf("the client got %d bytes after the session ended", after-before)
+	}
 }
 
 // The status text of a session can have 2048 bytes, and a frame has 65535.
@@ -497,10 +545,13 @@ func TestSessionOutputForAnAttachmentThatIsOverIsNotWritten(t *testing.T) {
 // do without.
 func TestSessionListGoesIntoOneFrame(t *testing.T) {
 	text := strings.Repeat("界", osc7501.MaxMsgBytes/len("界"))
-	list := func(sessions int) []sessionInfo {
+	blocked := func(id int, cwd, message string) sessionInfo {
+		return sessionInfo{ID: uint64(id), Started: "2026-01-02T03:04:05Z", Cwd: cwd, State: "blocked", Kind: "permission", Message: message}
+	}
+	list := func(sessions int, cwd, message string) []sessionInfo {
 		infos := make([]sessionInfo, sessions)
 		for i := range infos {
-			infos[i] = sessionInfo{ID: uint64(i + 1), Started: "2026-01-02T03:04:05Z", State: "blocked", Kind: "permission", Message: text}
+			infos[i] = blocked(i+1, cwd, message)
 		}
 		return infos
 	}
@@ -516,33 +567,44 @@ func TestSessionListGoesIntoOneFrame(t *testing.T) {
 		if len(infos) != sessions {
 			t.Fatalf("the list has %d sessions, want %d", len(infos), sessions)
 		}
-		for i, info := range infos {
-			if info.ID != uint64(i+1) || info.State != "blocked" || info.Kind != "permission" {
-				t.Fatalf("session %d lost its state: %+v", i+1, info)
-			}
-		}
 		return infos
 	}
+	short := func(message string) bool {
+		return message != "" && len(message) <= sessionListMessageBytes && strings.HasPrefix(text, message)
+	}
+	longPath := "/" + strings.Repeat("d", 579)
 	tests := []struct {
-		name     string
-		sessions int
-		check    func(message string) bool
+		name  string
+		infos []sessionInfo
+		want  func(id int, got sessionInfo) bool
 	}{
-		{"all of the text when the list goes into a frame", 8, func(m string) bool { return m == text }},
-		{"short text when all of the text is too much", 40, func(m string) bool {
-			return m != "" && len(m) <= sessionListMessageBytes && strings.HasPrefix(text, m)
+		{"all of the text when the list goes into a frame", list(8, "", text), func(id int, got sessionInfo) bool {
+			return got == blocked(id, "", text)
 		}},
-		{"no text when short text is too much", 500, func(m string) bool { return m == "" }},
+		{"short text when all of the text is too much", list(40, "", text), func(id int, got sessionInfo) bool {
+			return short(got.Message) && got == blocked(id, "", got.Message)
+		}},
+		{"no text when short text is too much", list(500, "", text), func(id int, got sessionInfo) bool {
+			return got == blocked(id, "", "")
+		}},
+		// This list goes into a frame only as a daemon that does not know
+		// the status sends it. The client got it before, and must get it.
+		{"no status when the state is too much", list(100, longPath, ""), func(id int, got sessionInfo) bool {
+			return got == sessionInfo{ID: uint64(id), Started: "2026-01-02T03:04:05Z", Cwd: longPath}
+		}},
+		{"the state when it goes into a frame", list(90, longPath, ""), func(id int, got sessionInfo) bool {
+			return got == blocked(id, longPath, "")
+		}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			payload, err := encodeSessionList(list(tt.sessions))
+			payload, err := encodeSessionList(tt.infos)
 			if err != nil {
 				t.Fatalf("encode the list: %v", err)
 			}
-			for _, info := range decode(t, payload, tt.sessions) {
-				if !tt.check(info.Message) {
-					t.Fatalf("session %d: the text has %d bytes", info.ID, len(info.Message))
+			for i, info := range decode(t, payload, len(tt.infos)) {
+				if !tt.want(i+1, info) {
+					t.Fatalf("session %d is not as it must be: state %q, kind %q, %d bytes of text, %d bytes of path", i+1, info.State, info.Kind, len(info.Message), len(info.Cwd))
 				}
 			}
 		})
@@ -561,7 +623,11 @@ func TestSessionListGoesIntoOneFrame(t *testing.T) {
 	if err != nil || frame.Type != FrameSessionListReply {
 		t.Fatalf("frame = %#x (%v), want the session list", frame.Type, err)
 	}
-	decode(t, frame.Payload, sessions)
+	for _, info := range decode(t, frame.Payload, sessions) {
+		if info.State != "blocked" || info.Kind != "permission" || !short(info.Message) {
+			t.Fatalf("session %d: state %q, kind %q, %d bytes of text", info.ID, info.State, info.Kind, len(info.Message))
+		}
+	}
 }
 
 func TestSessionListHasTheProgramStatus(t *testing.T) {

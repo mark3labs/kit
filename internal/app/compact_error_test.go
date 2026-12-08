@@ -36,6 +36,12 @@ func TestCompactErrorHasAClassOnlyForAProviderFailure(t *testing.T) {
 		{name: "context too large with a general status", err: wrap(&fantasy.ProviderError{StatusCode: 400, Message: "maximum context length is 8192 tokens"}), want: kit.ErrContextOverflow},
 		{name: "authentication with no status", err: wrap(&fantasy.ProviderError{AuthError: true, Message: "log in again"}), want: kit.ErrAuth},
 		{name: "a temporary failure with no status", err: wrap(&fantasy.ProviderError{TransientError: true, Message: "try again"}), want: kit.ErrProviderUnavailable},
+		// An error in a stream has no status. The flag for a temporary
+		// failure is set for a rate limit too, so the name of the failure
+		// comes first.
+		{name: "rate limit in a stream", err: wrap(&fantasy.ProviderError{ErrorType: "rate_limit_error", TransientError: true, Title: "rate limit exceeded", Message: "slow down"}), want: kit.ErrRateLimit},
+		{name: "rate limit by the name of the failure", err: wrap(&fantasy.ProviderError{ErrorType: "RESOURCE_EXHAUSTED", Message: "quota"}), want: kit.ErrRateLimit},
+		{name: "overload in a stream", err: wrap(&fantasy.ProviderError{ErrorType: "overloaded_error", TransientError: true, Title: "provider overloaded", Message: "request req_4291"}), want: kit.ErrProviderUnavailable},
 		{name: "a provider error with no status", err: wrap(&fantasy.ProviderError{Message: "rate limit reached"}), want: kit.ErrRateLimit},
 		{name: "a provider error that says nothing", err: wrap(&fantasy.ProviderError{StatusCode: 418, Message: "teapot"})},
 		// The text has a number or a word that a different class has. The

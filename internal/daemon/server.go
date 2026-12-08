@@ -387,6 +387,15 @@ func (s *remoteSession) endLinkLocked(wire uint32) {
 	}
 }
 
+// endLinks ends the attachment of each client, for a session that ends.
+func (s *remoteSession) endLinks() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for wire := range s.links {
+		s.endLinkLocked(wire)
+	}
+}
+
 // newLinkLocked gives a client the link of a new attachment.
 func (s *remoteSession) newLinkLocked(wire uint32) *statusLink {
 	if s.links == nil {
@@ -1025,24 +1034,32 @@ const sessionListMessageBytes = 160
 //
 // The status text of a session can have 2048 bytes (osc7501.MaxMsgBytes), so
 // the text of 32 sessions is larger than a frame, and a list that does not
-// go into a frame is not sent at all. The text is the part of a row that the
-// user can do without: a list that is too large has it cut short, and then
-// has none. Each session stays in the list, with its state and its kind. A
-// list that goes into a frame has all of the text.
+// go into a frame is not sent at all: the client then waits for it until its
+// time limit. The status is the part of a row that the list can do without.
+// A list that is too large has the text cut short, then has no text, and
+// then has no status at all: that is the list of a daemon that does not know
+// the status, so the status never keeps a list from the client that the
+// client got before. Each session stays in the list. A list that goes into a
+// frame has all of the status.
 func encodeSessionList(infos []sessionInfo) ([]byte, error) {
 	payload, err := json.Marshal(infos)
 	if err != nil {
 		return nil, fmt.Errorf("encode session list: %w", err)
 	}
-	for _, limit := range []int{sessionListMessageBytes, 0} {
+	smaller := []func(info *sessionInfo){
+		func(info *sessionInfo) { info.Message = osc7501.CleanText(info.Message, sessionListMessageBytes) },
+		func(info *sessionInfo) { info.Message = "" },
+		func(info *sessionInfo) { info.State, info.Kind = "", "" },
+	}
+	for _, reduce := range smaller {
 		if len(payload) <= maxPayload {
 			break
 		}
-		short := slices.Clone(infos)
-		for i := range short {
-			short[i].Message = osc7501.CleanText(short[i].Message, limit)
+		infos = slices.Clone(infos)
+		for i := range infos {
+			reduce(&infos[i])
 		}
-		if payload, err = json.Marshal(short); err != nil {
+		if payload, err = json.Marshal(infos); err != nil {
 			return nil, fmt.Errorf("encode session list: %w", err)
 		}
 	}
@@ -1290,6 +1307,13 @@ func (t *sessionTable) retireSession(id uint64) {
 		if logical == id {
 			wires = append(wires, wire)
 		}
+	}
+	if ok {
+		// The attachments of the session end here. Without the wire
+		// bindings, the detach of a client that goes to a different session
+		// finds nothing to end, and output of this session that its reader
+		// has not written yet would get to that client later.
+		s.endLinks()
 	}
 	for _, wire := range wires {
 		delete(t.wireMap, wire)
