@@ -2,6 +2,7 @@ package ui
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -83,10 +84,10 @@ func TestProgramStatusOfATurn(t *testing.T) {
 	wantRoot(t, statusStep(m, app.StepCompleteEvent{}), osc7501.StateDone, "", "")
 	wantRoot(t, statusStep(m, tea.KeyPressMsg{Code: 'a', Text: "a"}), osc7501.StateIdle, "", "")
 
-	// The turn fails: error with the first line of the failure.
+	// The turn fails: error with the general cause of the failure.
 	statusStep(m, core.SubmitMsg{Text: "again"})
 	got := statusStep(m, app.StepErrorEvent{Err: errors.New("rate limit\nrequest id 42")})
-	wantRoot(t, got, osc7501.StateError, "", "rate limit")
+	wantRoot(t, got, osc7501.StateError, "", "Rate limit")
 	wantRoot(t, statusStep(m, tea.PasteMsg{Content: "x"}), osc7501.StateIdle, "", "")
 
 	// The user cancels: idle, with no "done" in between.
@@ -329,8 +330,38 @@ func TestProgramStatusReportsAreAccepted(t *testing.T) {
 	if rec.State != osc7501.StateError || rec.App != "kit" {
 		t.Fatalf("the terminal has %+v", rec)
 	}
-	if len(rec.Msg) == 0 || len(rec.Msg) > programStatusErrorBytes {
-		t.Fatalf("the text of the failure has %d bytes", len(rec.Msg))
+	if rec.Msg != "" {
+		t.Fatalf("the text of the failure is %q, want none for a cause that is not known", rec.Msg)
+	}
+}
+
+// The text of an error comes from the provider or the network. It can have an
+// address with a key or the name of an account, or a part of the request. A
+// terminal can send the text of a report to a notification or to a different
+// device, and the daemon gives it to the session list. So the report has a
+// general cause only, and the text of the error stays in the transcript.
+func TestProgramStatusErrorTextIsGeneral(t *testing.T) {
+	const secret = "sk-test-0123456789"
+	tests := []struct {
+		err  error
+		want string
+	}{
+		{err: errors.New(`Post "https://api.example.com/v1/chat?key=` + secret + `": dial tcp: connection refused`), want: "Provider not available"},
+		{err: errors.New("status 401: incorrect API key provided: " + secret), want: "Authentication failed"},
+		{err: errors.New("status 429: too many requests for account acme-" + secret), want: "Rate limit"},
+		{err: errors.New(`status 400: invalid request: unknown field in "` + secret + `"`), want: "Request refused"},
+		{err: fmt.Errorf("turn: %w", kit.ErrContextOverflow), want: "Context window full"},
+		{err: errors.New("the tool printed " + secret), want: ""},
+	}
+	for _, tt := range tests {
+		for _, event := range []tea.Msg{app.StepErrorEvent{Err: tt.err}, app.CompactErrorEvent{Err: tt.err}} {
+			m := statusModel(&stubAppController{})
+			statusStep(m, core.SubmitMsg{Text: "hello"})
+			got := statusStep(m, event)
+			if got.State != osc7501.StateError || got.Msg != tt.want {
+				t.Errorf("%T with %q: the report is %+v, want an error with the text %q", event, tt.err, got, tt.want)
+			}
+		}
 	}
 }
 

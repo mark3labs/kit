@@ -1542,3 +1542,8 @@ func runInteractiveModeBubbleTea(_ context.Context, deps runModeDeps) error {
 // reports (OSC 7501) of the interactive UI on and off. The default is on: a
 // terminal that does not know the sequence ignores it.
 const programStatusKey = "program-status"
+
+// programStatusOff reports whether the user turned the program status
+// reports off. The attach client reads it too: the client is what writes to
+// the terminal of the user.
+func programStatusOff() bool { return !viper.GetBool(programStatusKey) }

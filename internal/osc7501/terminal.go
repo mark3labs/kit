@@ -55,7 +55,7 @@ func NewTracker() *Tracker {
 func (t *Tracker) Feed(p []byte) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.scan.feed(p, nil, t)
+	t.scan.feed(p, nil, nil, t)
 }
 
 // Filter reads one part of the output of the program, as Feed does. It appends
@@ -69,8 +69,38 @@ func (t *Tracker) Feed(p []byte) {
 func (t *Tracker) Filter(dst, p []byte) []byte {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.scan.feed(p, &dst, t)
+	t.scan.feed(p, &dst, nil, t)
 	return dst
+}
+
+// Relay reads one part of the output of the program, as Feed does. It appends
+// the output to dst and returns the result. Use it for output that goes on to
+// a terminal, or to a different Tracker, through a link that also carries a
+// Replay.
+//
+// The output is complete and in order. But the bytes of a sequence that can
+// be a report are appended only when the sequence is complete, so no result
+// ends in the middle of a report. A link that sends each result in one write
+// thus never divides a report, and a Replay can go between two writes. If the
+// link divided a report, the Replay in the middle would stop the report, and
+// the terminal would lose it.
+//
+// A result is not longer than len(p) + MaxSequenceBytes.
+func (t *Tracker) Relay(dst, p []byte) []byte {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.scan.feed(p, nil, &dst, t)
+	return dst
+}
+
+// FilterRelay does the work of Filter and of Relay in one read: it appends
+// the output without the reports to kept, and the output with each report in
+// one piece to relay.
+func (t *Tracker) FilterRelay(kept, relay, p []byte) ([]byte, []byte) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.scan.feed(p, &kept, &relay, t)
+	return kept, relay
 }
 
 // Root returns the root record.
@@ -135,6 +165,10 @@ func (t *Tracker) Version() uint64 {
 // one report that removes all records, then one report for each record. It
 // also returns the version of the set that it describes.
 //
+// The record that changed least recently is first. A terminal with a full
+// set removes the record that it got first, so with this order it removes the
+// same record as this Tracker does when the next record comes.
+//
 // The sequences come in parts of not more than partBytes bytes, for a link
 // that has a size limit for one write. No sequence is divided between two
 // parts, so other output can go between the parts. A partBytes below
@@ -149,7 +183,7 @@ func (t *Tracker) Replay(partBytes int) ([][]byte, uint64) {
 	defer t.mu.Unlock()
 	partBytes = max(partBytes, MaxSequenceBytes)
 	parts := [][]byte{[]byte(ClearAll)}
-	for _, rec := range t.sortedLocked() {
+	for _, rec := range t.oldestFirstLocked() {
 		seq := encode(rec.Report, rec.Progress)
 		if last := len(parts) - 1; len(parts[last])+len(seq) <= partBytes {
 			parts[last] = append(parts[last], seq...)
@@ -166,6 +200,22 @@ func (t *Tracker) sortedLocked() []Record {
 		out = append(out, e.rec)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+// oldestFirstLocked returns the records in the order in which they changed
+// last: the order in which they leave a full set, first to last.
+func (t *Tracker) oldestFirstLocked() []Record {
+	entries := make([]*trackedRecord, 0, len(t.records))
+	for _, e := range t.records {
+		entries = append(entries, e)
+	}
+	// Each change has its own clock value, so the order is total.
+	sort.Slice(entries, func(i, j int) bool { return entries[i].changed < entries[j].changed })
+	out := make([]Record, len(entries))
+	for i, e := range entries {
+		out[i] = e.rec
+	}
 	return out
 }
 
@@ -244,16 +294,31 @@ const (
 	bel = 0x07
 )
 
-// feed reads p. A correct report goes to t. If out is not nil, each byte that
-// is not part of an OSC 7501 sequence is appended to it, in order.
+// feed reads p. A correct report goes to t.
+//
+// If kept is not nil, each byte that is not part of an OSC 7501 sequence is
+// appended to it, in order. If whole is not nil, each byte of p is appended
+// to it, in order, but a byte of a sequence that can be a report only when
+// the scanner knows that the sequence is complete, or that it is no report.
 //
 // The body of a string sequence (OSC, DCS, APC) cannot contain an ESC, so the
 // scanner does not follow sequences of other types: their bytes go through
 // scanGround, and no part of them can look like the start of an OSC.
-func (s *scanner) feed(p []byte, out *[]byte, t *Tracker) {
+func (s *scanner) feed(p []byte, kept, whole *[]byte, t *Tracker) {
+	// emit is for bytes that are not part of an OSC 7501 sequence.
 	emit := func(b ...byte) {
-		if out != nil {
-			*out = append(*out, b...)
+		if kept != nil {
+			*kept = append(*kept, b...)
+		}
+		if whole != nil {
+			*whole = append(*whole, b...)
+		}
+	}
+	// pass is for the bytes of an OSC 7501 sequence: a report, or a
+	// sequence that was stopped or is too long. They are not kept.
+	pass := func(b ...byte) {
+		if whole != nil {
+			*whole = append(*whole, b...)
 		}
 	}
 	// release gives up a sequence that is not an OSC 7501.
@@ -312,9 +377,14 @@ func (s *scanner) feed(p []byte, out *[]byte, t *Tracker) {
 		case scanBody:
 			switch {
 			case c == bel:
+				pass(s.held...)
+				pass(c)
 				s.finish(t)
 			case len(s.held)+len(terminator) > MaxSequenceBytes:
-				// One more byte and its terminator do not fit.
+				// One more byte and its terminator do not fit. A sequence
+				// of this length is no report, so its bytes are not held
+				// back from here on.
+				pass(s.held...)
 				s.held = s.held[:0]
 				s.state = scanDrop
 				i--
@@ -326,11 +396,14 @@ func (s *scanner) feed(p []byte, out *[]byte, t *Tracker) {
 
 		case scanBodyEsc:
 			if c == '\\' {
+				pass(s.held...)
+				pass(esc, c)
 				s.finish(t)
 				continue
 			}
 			// The ESC did not end the sequence: it stopped it. The report
 			// is dropped, and the ESC starts something new.
+			pass(s.held...)
 			s.held = append(s.held[:0], esc)
 			s.state = scanEsc
 			i--
@@ -338,13 +411,18 @@ func (s *scanner) feed(p []byte, out *[]byte, t *Tracker) {
 		case scanDrop:
 			switch c {
 			case bel:
+				pass(c)
 				s.state = scanGround
 			case esc:
+				// Not passed on yet: it can be the start of a report.
 				s.state = scanDropEsc
+			default:
+				pass(c)
 			}
 
 		case scanDropEsc:
 			if c == '\\' {
+				pass(esc, c)
 				s.state = scanGround
 				continue
 			}
@@ -370,7 +448,9 @@ func (s *scanner) finish(t *Tracker) {
 //
 // A pair that is not correct is skipped, and the other pairs are used. A
 // report that is larger than a limit, or has text that does not decode or
-// contains a control character, is ignored fully.
+// contains a control character, is ignored fully. So is a report with an ID
+// that is not correct: the report names a record, and it must not change a
+// different one.
 func parseReport(body []byte) (Record, bool) {
 	rec := Record{Progress: -1}
 	values := make(map[string]string, 8)
@@ -379,6 +459,15 @@ func parseReport(body []byte) (Record, bool) {
 		key, value = strings.TrimSpace(key), strings.TrimSpace(value)
 		if len(key) > maxKeyBytes {
 			return rec, false
+		}
+		if key == "id" {
+			// The ID says which record the report is for. Any other pair
+			// that is not correct is skipped, but not this one: the report
+			// would then be for the root record, and a clear would remove
+			// all records. The value stays as it is, and a value that is
+			// no ID stops the report below.
+			values[key] = value
+			continue
 		}
 		if !found || !validKey(key) || !validValue(value) {
 			continue

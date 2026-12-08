@@ -328,13 +328,17 @@ func (m *sessionPickerModel) renderRow(item PopupItem, innerWidth int, isCursor 
 	rightW := lipgloss.Width(status + statusSep + right)
 
 	// indicator(2) + head + gap(2) + path ... gap + right
+	//
+	// The name and the path are cut by columns, not by characters: a wide
+	// character is two columns, and a row that is wider than the list
+	// pushes the status out of view.
 	avail := max(innerWidth-2-rightW-2, 10)
-	head := truncateRunes(sessionHead(e), avail)
+	head := ansi.Truncate(sessionHead(e), avail, "…")
 	path := ""
 	if e.Cwd != "" {
 		room := avail - lipgloss.Width(head) - 2
 		if room >= 6 {
-			path = truncateRunes(shortenPath(e.Cwd), room)
+			path = ansi.Truncate(shortenPath(e.Cwd), room, "…")
 		}
 	}
 

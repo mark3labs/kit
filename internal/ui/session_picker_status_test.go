@@ -137,3 +137,31 @@ func TestSessionPickerStatusTextIsSafeAndShort(t *testing.T) {
 		}
 	}
 }
+
+// The name of a session and its directory can have wide characters: one
+// character, two columns. The row gives columns to the status, so the name
+// must be cut by columns and not by characters. If not, the row is wider
+// than the list.
+func TestSessionPickerRowWithWideTextFitsItsWidth(t *testing.T) {
+	m := newSessionPickerModel(nil, "Live sessions")
+	wide := strings.Repeat("界", 10)
+	entries := []SessionEntry{
+		{ID: 12, Name: wide, State: osc7501.StateWorking},
+		{ID: 12, Name: wide, State: osc7501.StateBlocked, Kind: osc7501.KindPermission, Message: "Approval needed"},
+		{ID: 12, Name: wide, Cwd: "/srv/" + wide + "/" + wide, Clients: 2, State: osc7501.StateError, Message: wide},
+		{ID: 12, Name: wide, Cwd: "/srv/" + wide},
+	}
+	for i, e := range entries {
+		for width := 30; width <= 90; width++ {
+			for _, cursor := range []bool{false, true} {
+				row := stripAnsi(m.renderRow(PopupItem{Meta: pickerRow{entry: e, selectable: true}}, width, cursor))
+				if got := lipgloss.Width(row); got > width {
+					t.Fatalf("entry %d, width %d, cursor %v: the row has %d columns: %q", i, width, cursor, got, row)
+				}
+				if mark := sessionStatusMark(e.State); !strings.Contains(row, mark) {
+					t.Fatalf("entry %d, width %d: the row has no mark %q: %q", i, width, mark, row)
+				}
+			}
+		}
+	}
+}

@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -30,7 +31,8 @@ import (
 //
 // Privacy: a terminal can show the text of a report in a notification or send
 // it to a phone. The text here is general on purpose. It names a tool, and
-// never its arguments, the prompt of the user or text from the model.
+// never its arguments, the prompt of the user, text from the model or the
+// text of an error.
 
 // programStatusApp is the app key of each root report. A report replaces its
 // record fully, so each report must have it.
@@ -150,20 +152,30 @@ func (m *AppModel) noteTurnOutcome(msg tea.Msg) {
 	}
 }
 
-// errorStatusText is the text for a turn that failed: the first line of the
-// error, cut short. An error comes from the provider or the network. It is
-// not the text of the model and not the arguments of a tool.
+// errorStatusText is the text for a turn that failed: one of a small set of
+// general causes, or no text when the cause is not known.
+//
+// The text of the error itself is not sent. It comes from the provider or
+// the network, and it can contain an address with the name of an account or
+// with a key, or a part of the request. The transcript shows all of it.
 func errorStatusText(err error) string {
-	if err == nil {
+	err = kit.ClassifyProviderError(err)
+	switch {
+	case err == nil:
 		return ""
+	case errors.Is(err, kit.ErrContextOverflow):
+		return "Context window full"
+	case errors.Is(err, kit.ErrRateLimit):
+		return "Rate limit"
+	case errors.Is(err, kit.ErrAuth):
+		return "Authentication failed"
+	case errors.Is(err, kit.ErrProviderUnavailable):
+		return "Provider not available"
+	case errors.Is(err, kit.ErrInvalidRequest):
+		return "Request refused"
 	}
-	line, _, _ := strings.Cut(strings.TrimSpace(err.Error()), "\n")
-	return osc7501.CleanText(line, programStatusErrorBytes)
+	return ""
 }
-
-// programStatusErrorBytes is the length limit for the text of a failure. A
-// terminal shows the text in a small space.
-const programStatusErrorBytes = 160
 
 // programStatusRecords returns the records that the terminal must have: the
 // root record, and one child record for each subagent and each background job

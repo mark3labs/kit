@@ -121,7 +121,8 @@ Inside a session, Ctrl-] is the multiplexer prefix:
 			// directory, and the session inherits the environment of the
 			// shell that asked for it. Dropped again by RunHost: a
 			// directory here names nothing on a paired host.
-			Spec: attachSpec(),
+			Spec:            attachSpec(),
+			NoProgramStatus: programStatusOff(),
 		}
 
 		if attachAll {

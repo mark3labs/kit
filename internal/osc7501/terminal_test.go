@@ -3,6 +3,7 @@ package osc7501
 import (
 	"bytes"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -119,12 +120,18 @@ func TestParseReport(t *testing.T) {
 			want: Record{Report: Report{State: StateClear, ID: "job/1"}, Progress: -1}},
 		{name: "the largest msg", body: "state=done:msg=" + msg(MaxMsgBytes), ok: true,
 			want: Record{Report: Report{State: StateDone, Msg: strings.Repeat("a", MaxMsgBytes)}, Progress: -1}},
+		{name: "the last ID is used", body: "state=idle:id=job!1:id=job/1", ok: true,
+			want: Record{Report: Report{State: StateIdle, ID: "job/1"}, Progress: -1}},
 
 		{name: "the feature query", body: "?"},
 		{name: "no state", body: "app=kit"},
 		{name: "a state that is not known", body: "state=sleeping"},
 		{name: "an ID that is not correct", body: "state=idle:id=a//b"},
 		{name: "an empty ID", body: "state=idle:id="},
+		{name: "an ID with a byte from outside the value set", body: "state=idle:id=job!1"},
+		{name: "a clear with an ID that is not correct", body: "state=clear:id=job!1"},
+		{name: "an ID with no value", body: "state=clear:id"},
+		{name: "a last ID that is not correct", body: "state=idle:id=job/1:id=job!1"},
 		{name: "an ID that is too deep", body: "state=idle:id=1/2/3/4/5/6/7/8/9"},
 		{name: "a key that is too long", body: "state=idle:" + strings.Repeat("k", 17) + "=1"},
 		{name: "an app name that is too long", body: "state=idle:app=" + strings.Repeat("a", 33)},
@@ -157,6 +164,11 @@ func TestTrackerIgnoredReportChangesNothing(t *testing.T) {
 	version := tr.Version()
 	tr.Feed([]byte(report("state=done:msg=" + b64("a\nb"))))
 	tr.Feed([]byte(report("state=idle:id=bad//id")))
+	// A pair that is not correct is skipped. If the ID pair were skipped
+	// too, these reports would be for the root record: the first would
+	// replace it, and the second would remove all records.
+	tr.Feed([]byte(report("state=idle:id=job!1")))
+	tr.Feed([]byte(report("state=clear:id=job!1")))
 	tr.Feed([]byte("\x1b]7501;?\x1b\\"))
 	if rec := root(t, tr); rec.State != StateBlocked || rec.Kind != KindQuestion {
 		t.Errorf("root = %+v", rec)
@@ -449,6 +461,166 @@ func TestTrackerReplayInParts(t *testing.T) {
 			tr.Feed(part)
 			if len(tr.Records()) == 0 {
 				t.Fatalf("part %d has no complete report", i)
+			}
+		}
+	}
+}
+
+// A terminal with a full set removes the record that it got first. The replay
+// must thus give the records in the order of their last change. With a
+// different order, the terminal and the Tracker remove different records when
+// the next record comes.
+func TestTrackerReplayKeepsTheOrderOfChange(t *testing.T) {
+	src := NewTracker()
+	for i := 1; i < MaxRecords; i++ {
+		src.Feed([]byte(report(fmt.Sprintf("state=idle:id=job/%d", i))))
+	}
+	// The root record is the newest record, and the first one in ID order.
+	src.Feed([]byte(report("state=blocked:kind=permission:app=kit")))
+
+	dst := NewTracker()
+	parts, _ := src.Replay(MaxSequenceBytes)
+	for _, part := range parts {
+		dst.Feed(part)
+	}
+	if got, want := dst.Records(), src.Records(); !slices.Equal(got, want) {
+		t.Fatalf("after the replay: got %d records, want %d", len(got), len(want))
+	}
+
+	// One more record: each set removes its oldest record.
+	next := []byte(report("state=working:id=job/new"))
+	src.Feed(next)
+	dst.Feed(next)
+	if rec, ok := dst.Root(); !ok || rec.State != StateBlocked {
+		t.Errorf("the terminal removed the newest record: root = %+v, %v", rec, ok)
+	}
+	if got, want := dst.Records(), src.Records(); !slices.Equal(got, want) {
+		t.Errorf("the two sets removed different records")
+	}
+
+	// A record that changes again goes to the end.
+	src = feed(t, report("state=idle:id=a"), report("state=idle:id=b"), report("state=done:id=a"))
+	parts, _ = src.Replay(MaxSequenceBytes)
+	want := ClearAll + Encode(Report{State: StateIdle, ID: "b"}) + Encode(Report{State: StateDone, ID: "a"})
+	if got := string(bytes.Join(parts, nil)); got != want {
+		t.Errorf("replay = %q, want %q", got, want)
+	}
+}
+
+// A link sends each result of Relay in one write. No result must end in the
+// middle of a report.
+func TestTrackerRelayKeepsEachReportWhole(t *testing.T) {
+	for _, st := range []string{"\x1b\\", "\x07"} {
+		seq := "\x1b]7501;state=blocked:kind=permission:app=kit" + st
+		stream := "before\x1b[31m" + seq + "after"
+		start := strings.Index(stream, seq)
+		end := start + len(seq)
+		for cut := 0; cut <= len(stream); cut++ {
+			tr := NewTracker()
+			first := tr.Relay(nil, []byte(stream[:cut]))
+			second := tr.Relay(nil, []byte(stream[cut:]))
+			if got := string(first) + string(second); got != stream {
+				t.Fatalf("cut at %d: the two results are %q, want the stream", cut, got)
+			}
+			want := cut
+			switch {
+			case cut > start && cut < end:
+				// All of the sequence waits for its end.
+				want = start
+			case cut > 0 && stream[cut-1] == esc:
+				// An ESC waits for the byte that says what it starts.
+				want = cut - 1
+			}
+			if len(first) != want {
+				t.Fatalf("cut at %d: the first result is %q, want %d bytes", cut, first, want)
+			}
+			if rec := root(t, tr); rec.State != StateBlocked {
+				t.Fatalf("cut at %d: root = %+v", cut, rec)
+			}
+		}
+	}
+}
+
+// The fault that Relay prevents. The output goes through a link in two
+// writes, the two writes divide a report, and a replay goes between them. If
+// the first write had the start of the report, the replay would stop the
+// report there. The receiver would then keep the old state from the replay.
+func TestTrackerReplayBetweenTwoRelayWrites(t *testing.T) {
+	blocked := report("state=blocked:kind=permission:app=kit")
+	for cut := 1; cut < len(blocked); cut++ {
+		src := feed(t, report("state=working:app=kit"))
+		dst := NewTracker() // the Tracker or the terminal at the other end
+
+		dst.Feed(src.Relay(nil, []byte(blocked[:cut])))
+		parts, version := src.Replay(MaxSequenceBytes)
+		for _, part := range parts {
+			dst.Feed(part)
+		}
+		// The sender compares the versions here. They are the same: the
+		// report is not complete, so no new replay follows.
+		if src.Version() != version {
+			t.Fatalf("cut at %d: the version changed before the report was complete", cut)
+		}
+		dst.Feed(src.Relay(nil, []byte(blocked[cut:])))
+
+		if got, want := dst.Records(), src.Records(); !slices.Equal(got, want) {
+			t.Fatalf("cut at %d: the receiver has %+v, the sender has %+v", cut, got, want)
+		}
+		if rec := root(t, dst); rec.State != StateBlocked {
+			t.Fatalf("cut at %d: the receiver has root %+v", cut, rec)
+		}
+	}
+}
+
+// Relay changes when bytes go on, and never which bytes. That includes a
+// sequence that is no report: one that is stopped, or one that is too long.
+func TestTrackerRelayPassesAllBytes(t *testing.T) {
+	long := "\x1b]7501;state=idle:x=" + strings.Repeat("a", 2*MaxSequenceBytes)
+	tests := []struct {
+		stream string
+		// held is the number of bytes at the end that wait in the Tracker:
+		// the start of a sequence that has no end yet.
+		held int
+	}{
+		{stream: "plain text"},
+		{stream: "\x1b[1mbold\x1b[0m \x1b]0;title\x07 \x1b]7;file://host/dir\x1b\\ \x1b]75;x\x07"},
+		{stream: "a sequence that is stopped \x1b]7501;state=wor\x1b[31mred"},
+		{stream: "two reports " + report("state=working") + report("state=done:id=a") + " end"},
+		{stream: "the feature query \x1b]7501;?\x1b\\ end"},
+		{stream: "\x1b\x1b]7501;state=done\x07"},
+		{stream: long + "\x07after"},
+		{stream: long + "\x1b\\after"},
+		{stream: long + "\x1b]7501;state=done\x07after"},
+		{stream: "an end in a sequence \x1b]7501;state=idle", held: len("\x1b]7501;state=idle")},
+		{stream: "an end in a terminator " + "\x1b]7501;state=idle\x1b", held: len("\x1b]7501;state=idle\x1b")},
+		{stream: "an end after an ESC \x1b", held: 1},
+		{stream: long + "\x1b", held: 1},
+	}
+	for i, tt := range tests {
+		stream := tt.stream
+		// What Filter keeps does not change when Relay runs in the same read.
+		wantKept := string(NewTracker().Filter(nil, []byte(stream)))
+		wantRecords := feed(t, stream).Records()
+		wantRelay := stream[:len(stream)-tt.held]
+		for _, size := range []int{1, 2, 3, 7, 100, MaxSequenceBytes, len(stream)} {
+			tr := NewTracker()
+			var kept, all, relay []byte
+			for start := 0; start < len(stream); start += size {
+				part := []byte(stream[start:min(start+size, len(stream))])
+				kept, relay = tr.FilterRelay(kept, relay[:0], part)
+				if len(relay) > len(part)+MaxSequenceBytes {
+					t.Fatalf("stream %d, part size %d: a result of %d bytes for a part of %d", i, size, len(relay), len(part))
+				}
+				all = append(all, relay...)
+			}
+			if string(all) != wantRelay {
+				t.Fatalf("stream %d, part size %d: relayed %d bytes, want %d: %q", i, size, len(all), len(wantRelay), all)
+			}
+			if string(kept) != wantKept {
+				t.Fatalf("stream %d, part size %d: kept %q, want %q", i, size, kept, wantKept)
+			}
+			if got := tr.Records(); !slices.Equal(got, wantRecords) {
+				t.Fatalf("stream %d, part size %d: records %+v, want %+v", i, size, got, wantRecords)
 			}
 		}
 	}

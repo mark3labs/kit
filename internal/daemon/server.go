@@ -298,10 +298,15 @@ func (t *sessionTable) sendTermModes(s *remoteSession, wire uint32) {
 // this session afterwards, and none from a session that the client showed
 // before. It goes to the asking client only.
 //
-// The session's output goes to the same client from a different goroutine. A
-// report there can be newer than this replay and arrive before it; the replay
-// would then put the older record back. Thus the version is compared after
-// the write, and the replay is sent again if a report came in between.
+// The session's output goes to the same client from a different goroutine
+// (see watchSession). Two things keep the two in order:
+//
+//   - A frame of output never ends in the middle of a report, so a frame of
+//     this replay cannot stop one.
+//   - A report in the output can be newer than this replay and arrive before
+//     it; the replay would then put the older record back. Thus the version
+//     is compared after the write, and the replay is sent again if a report
+//     came in between.
 func (t *sessionTable) sendProgramStatus(s *remoteSession, wire uint32) {
 	if s.status == nil {
 		return
@@ -321,6 +326,12 @@ func (t *sessionTable) sendProgramStatus(s *remoteSession, wire uint32) {
 		}
 	}
 }
+
+// outputReadSize is the size of one read of session output. A Tracker can
+// hold back the start of a report from one read and give it with the next
+// one. With those bytes, the output for one frame is not larger than
+// chunkSize.
+const outputReadSize = chunkSize - osc7501.MaxSequenceBytes
 
 // statusReplayTries bounds the replays of program status records for one
 // request. A second try is necessary only when a report arrives during the
@@ -1094,27 +1105,36 @@ func (t *sessionTable) watchSession(s *remoteSession) {
 	// Session -> clients: raw child output as DATA frames fanned out to
 	// every attached client (shared view).
 	go func(sess *remoteSession) {
-		buf := make([]byte, chunkSize)
+		buf := make([]byte, outputReadSize)
+		var live []byte
 		for {
 			n, err := sess.io.Read(buf)
 			if n > 0 {
+				out := buf[:n]
 				// Watch the stream for terminal modes on the way past.
 				// The next client to attach is handed them; it will
 				// never see the sequences themselves, because the child
 				// sends each one once.
 				if sess.modes != nil {
-					sess.modes.Feed(buf[:n])
+					sess.modes.Feed(out)
 				}
 				// The program status reports are read on the way past
 				// too, before the output goes to the clients: a replay
-				// to a client that attaches relies on that order.
+				// to a client that attaches relies on that order. The
+				// replay also relies on frames that have only complete
+				// reports. A read can end in the middle of one, so the
+				// start of a report waits for its end (see
+				// osc7501.Tracker.Relay).
 				if sess.status != nil {
-					sess.status.Feed(buf[:n])
+					live = sess.status.Relay(live[:0], out)
+					out = live
 				}
-				for _, wire := range sess.clientIDs() {
-					// Write errors mean the tunnel is gone; the restart
-					// loop takes over from here.
-					_ = t.writeTo(Frame{Type: FrameData, Session: wire, Payload: buf[:n]})
+				if len(out) > 0 {
+					for _, wire := range sess.clientIDs() {
+						// Write errors mean the tunnel is gone; the
+						// restart loop takes over from here.
+						_ = t.writeTo(Frame{Type: FrameData, Session: wire, Payload: out})
+					}
 				}
 			}
 			if err != nil {

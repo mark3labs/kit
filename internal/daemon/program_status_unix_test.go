@@ -62,6 +62,38 @@ func awaitScrollback(t *testing.T, h *sessionHost, want string) {
 	}
 }
 
+// awaitSink waits until serve has given the connection to the pump. serve
+// sends the hello first, so a test that has read the hello does not know that
+// the pump sends output already. Output that comes before that is dropped.
+func awaitSink(t *testing.T, h *sessionHost) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		h.mu.Lock()
+		ready := h.sink != nil
+		h.mu.Unlock()
+		if ready {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the host did not start to send output to the daemon")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// readData returns the payload of the next frame from the host, which must be
+// a data frame.
+func readData(t *testing.T, daemon net.Conn) []byte {
+	t.Helper()
+	_ = daemon.SetReadDeadline(time.Now().Add(5 * time.Second))
+	frame, err := ReadFrame(daemon)
+	if err != nil || frame.Type != FrameData {
+		t.Fatalf("frame = %#x (%v), want data", frame.Type, err)
+	}
+	return frame.Payload
+}
+
 // A report says what the child does now. The scrollback is replayed to each
 // client that attaches, possibly an hour later: a report in it would tell the
 // terminal about a question that was answered long ago. The reports go to
@@ -131,12 +163,85 @@ func TestSessionHostWithNoRecordsReplaysNothing(t *testing.T) {
 	if frame, err := ReadFrame(daemon); err != nil || frame.Type != FrameHello {
 		t.Fatalf("first frame = %#x (%v), want the hello", frame.Type, err)
 	}
+	awaitSink(t, h)
 	if _, err := tty.Write([]byte("hello")); err != nil {
 		t.Fatalf("write child output: %v", err)
 	}
-	_ = daemon.SetReadDeadline(time.Now().Add(5 * time.Second))
-	frame, err := ReadFrame(daemon)
-	if err != nil || frame.Type != FrameData || string(frame.Payload) != "hello" {
-		t.Fatalf("second frame = %#x %q (%v), want the child output", frame.Type, frame.Payload, err)
+	if got := readData(t, daemon); string(got) != "hello" {
+		t.Fatalf("second frame = %q, want the child output", got)
+	}
+}
+
+// A read from the PTY can end in the middle of a report. The daemon then gets
+// the output up to the report, and the report in one piece with the next
+// frame. A frame of a replay that goes between the two thus cannot stop the
+// report, and the daemon does not keep the older state from the replay.
+func TestSessionHostSendsEachReportInOneFrame(t *testing.T) {
+	h, tty, daemon, server := ptySessionHost(t)
+	write := func(part string) {
+		t.Helper()
+		if _, err := tty.Write([]byte(part)); err != nil {
+			t.Fatalf("write child output: %v", err)
+		}
+	}
+
+	// One record, so that the host has something to replay.
+	write(osc7501.Encode(statusWorking) + "start")
+	awaitScrollback(t, h, "start")
+
+	go h.serve(t.Context(), server)
+	if frame, err := ReadFrame(daemon); err != nil || frame.Type != FrameHello {
+		t.Fatalf("first frame = %#x (%v), want the hello", frame.Type, err)
+	}
+	learned := osc7501.NewTracker()
+	replay := osc7501.ClearAll + osc7501.Encode(statusWorking)
+	if got := readData(t, daemon); string(got) != replay {
+		t.Fatalf("second frame = %q, want the records", got)
+	}
+	learned.Feed([]byte(replay))
+
+	// The first half of a report: the daemon gets the text before it only.
+	report := osc7501.Encode(statusBlocked)
+	half := len(report) / 2
+	write("before " + report[:half])
+	var got []byte
+	for string(got) != "before " {
+		got = append(got, readData(t, daemon)...)
+		if len(got) > len("before ") {
+			t.Fatalf("the daemon got %q: a frame has the start of a report", got)
+		}
+	}
+	learned.Feed(got)
+
+	// A replay at this moment.
+	go h.replayStatus()
+	if got := readData(t, daemon); string(got) != replay {
+		t.Fatalf("frame after the first half = %q, want the replay", got)
+	}
+	learned.Feed([]byte(replay))
+
+	// The second half: the report comes in one piece.
+	write(report[half:] + " after")
+	got = readData(t, daemon)
+	if !bytes.HasPrefix(got, []byte(report)) {
+		t.Fatalf("frame after the second half = %q, want it to start with the report", got)
+	}
+	for !bytes.HasSuffix(got, []byte(" after")) {
+		got = append(got, readData(t, daemon)...)
+	}
+	if want := report + " after"; string(got) != want {
+		t.Fatalf("the daemon got %q, want %q", got, want)
+	}
+	learned.Feed(got)
+
+	if root, ok := learned.Root(); !ok || root.Report != statusBlocked {
+		t.Fatalf("the daemon has %+v, want the report that came in two reads", root)
+	}
+	if got, want := learned.Records(), h.status.Records(); !slices.Equal(got, want) {
+		t.Fatalf("the daemon learned %+v, the host has %+v", got, want)
+	}
+	awaitScrollback(t, h, "after")
+	if got := string(h.scroll.Bytes()); got != "startbefore  after" {
+		t.Fatalf("scrollback = %q, want the text with no reports", got)
 	}
 }

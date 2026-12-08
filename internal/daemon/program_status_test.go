@@ -286,6 +286,69 @@ func TestWatchSessionReadsTheProgramStatus(t *testing.T) {
 	}
 }
 
+// A read of the session output can end in the middle of a report, and a
+// client can attach at that moment. The replay to that client then goes out
+// between the two reads. If the client had the first half of the report
+// already, the replay would stop the report: the terminal would keep the
+// older state from the replay, for example "working" for a session that
+// waits for an approval. So the start of a report waits for its end.
+func TestProgramStatusReplayBetweenTwoReadsOfAReport(t *testing.T) {
+	table := newTestTable(t)
+	// The table is closing: the end of this session must not retire it.
+	table.closing.Store(true)
+
+	r, w := io.Pipe()
+	ended := make(chan struct{})
+	sess := statusSession(table, 1, statusWorking)
+	sess.io = &streamIO{r: r, ended: ended}
+
+	var buf sharedBuffer
+	conn := table.conns.addLocal(newFrameSink(&buf))
+	sess.attachClient(conn.id, winSize{80, 24})
+	table.watchSession(sess)
+
+	write := func(part string) {
+		t.Helper()
+		if _, err := w.Write([]byte(part)); err != nil {
+			t.Fatalf("write session output: %v", err)
+		}
+	}
+	await := func(want string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for buf.data(t) != want {
+			if time.Now().After(deadline) {
+				t.Fatalf("the client got %q, want %q", buf.data(t), want)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+
+	report := osc7501.Encode(statusBlocked)
+	half := len(report) / 2
+	write("before " + report[:half])
+	// The client has the output up to the report, and no part of the report.
+	await("before ")
+
+	table.sendProgramStatus(sess, conn.id)
+	replay := osc7501.ClearAll + osc7501.Encode(statusWorking)
+	await("before " + replay)
+
+	write(report[half:] + " after")
+	_ = w.Close()
+	close(ended)
+	await("before " + replay + report + " after")
+
+	terminal := osc7501.NewTracker()
+	terminal.Feed([]byte(buf.data(t)))
+	if got, want := terminal.Records(), sess.status.Records(); !slices.Equal(got, want) {
+		t.Fatalf("the terminal has %+v, the daemon has %+v", got, want)
+	}
+	if root, ok := terminal.Root(); !ok || root.Report != statusBlocked {
+		t.Fatalf("the terminal has %+v, want the report that came in two reads", root)
+	}
+}
+
 func TestSessionListHasTheProgramStatus(t *testing.T) {
 	table := newTestTable(t)
 	table.fakeSession(1) // no record set: an older session host
@@ -410,6 +473,65 @@ func TestClientClearsTheProgramStatusWhenASessionLeaves(t *testing.T) {
 		t.Fatal(err)
 	}
 	if want := "shown " + sessionLeaveSeq; string(got) != want {
+		t.Fatalf("the terminal got %q, want %q", got, want)
+	}
+}
+
+// A user turns the reports off for a terminal that shows the sequence as
+// text. The setting of the session is not sufficient for that: the session
+// can be older than the setting or run on a different machine, and the daemon
+// and the client write sequences of their own. The client is what writes to
+// the terminal, so the client keeps all of them from it.
+func TestClientKeepsTheProgramStatusFromATerminalThatMustNotGetIt(t *testing.T) {
+	off := AttachOptions{NoProgramStatus: true}
+	if got := off.leaveSeq(); got != terminalResetSeq {
+		t.Fatalf("leave sequence with the reports off = %q, want only the mode reset", got)
+	}
+	if got := (AttachOptions{}).leaveSeq(); got != sessionLeaveSeq {
+		t.Fatalf("leave sequence = %q, want the mode reset and the clear", got)
+	}
+
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := os.Stdout
+	os.Stdout = outW
+	defer func() { os.Stdout = old; _ = outR.Close() }()
+
+	conn := newClientConn(&lockedBuffer{})
+	conn.statusFilter = osc7501.NewTracker()
+	conn.attached.Store(true)
+	report := osc7501.Encode(statusBlocked)
+	half := len(report) / 2
+	for _, frame := range []string{
+		// What the daemon gives at attach, and other sequences.
+		osc7501.ClearAll + osc7501.Encode(statusWorking) + "shown \x1b[1mbold\x1b[0m",
+		// A report in two frames.
+		" one " + report[:half],
+		report[half:] + "two ",
+		// The session leaves the screen in the middle of a sequence.
+		"three" + report[:half],
+	} {
+		if err := conn.writeSessionOutput([]byte(frame)); err != nil {
+			t.Fatalf("write session output: %v", err)
+		}
+	}
+	conn.leaveSession()
+	_, _ = os.Stdout.WriteString(off.leaveSeq())
+
+	// The next session starts with a clean stream.
+	conn.attached.Store(true)
+	if err := conn.writeSessionOutput([]byte(" next")); err != nil {
+		t.Fatalf("write session output: %v", err)
+	}
+	_ = outW.Close()
+
+	got, err := io.ReadAll(outR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "shown \x1b[1mbold\x1b[0m one two three" + terminalResetSeq + " next"; string(got) != want {
 		t.Fatalf("the terminal got %q, want %q", got, want)
 	}
 }

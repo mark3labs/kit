@@ -27,7 +27,7 @@ follow it.
 | A retry waits | `working` | `Retry 2` |
 | A prompt or an overlay of an extension opens during a turn | `blocked`, with a kind | `Approval needed`, `Answer needed` or `Password needed` |
 | The turn ends correctly | `done`, then `idle` when you next press a key | — |
-| The turn fails | `error`, then `idle` when you next press a key | The first line of the error |
+| The turn fails | `error`, then `idle` when you next press a key | A general cause, for example `Rate limit`, or no text |
 | You cancel the turn | `idle` | — |
 | A subagent runs | `working`, as the child record `sub/<id>` | The name of the agent, as the title |
 | A background job runs | `working`, as the child record `job/<id>` | The type of the job, as the title |
@@ -54,8 +54,13 @@ not `blocked`. No turn waits behind it, and you are there.
 A terminal can show the text of a report in a notification, or send it to a
 different device. Kit thus keeps the text general. It contains the name of a
 tool, and it never contains the arguments of the tool, your prompt, the
-question of a prompt or text from the model. The text of a failed turn is the
-first line of the error, cut to 160 bytes.
+question of a prompt or text from the model.
+
+The text of a failed turn is a general cause: `Rate limit`,
+`Authentication failed`, `Provider not available`, `Context window full` or
+`Request refused`. It is empty when Kit does not know the cause. The text of
+the error itself is not in the report, because it can contain an address, the
+name of an account or a part of the request. You find it in the transcript.
 
 Text that a tool or the model prints cannot send a report: Kit draws the
 transcript as cells, and an escape sequence in the transcript does not get to
@@ -99,6 +104,21 @@ program-status: false
 
 or set `KIT_PROGRAM_STATUS=false` in the environment. Do this if your
 terminal shows the sequence as text.
+
+The setting has an effect in two places:
+
+- A Kit session reads it when it starts. With the setting off, the session
+  sends no reports. A session that runs already keeps the setting that it
+  started with.
+- The client that shows a [detachable session](/advanced/remote-sessions) in
+  your terminal (`kit`, `kit session attach`) reads it each time it starts.
+  With the setting off, the client removes all OSC 7501 sequences from the
+  output before it writes to your terminal. Your terminal thus gets none from
+  a session that still sends reports: a session that is older than the
+  setting, or a session on a paired host.
+
+The session picker gets the state from the daemon and not from your terminal.
+It continues to show the state of each session that sends reports.
 
 Only the interactive UI sends reports. Non-interactive runs (`kit "prompt"`,
 `--quiet`, `--json`) and ACP mode do not.

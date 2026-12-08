@@ -124,6 +124,25 @@ type AttachOptions struct {
 	// its sessions from 1, so a redial that landed somewhere else would
 	// silently drop the user into a stranger's session.
 	Redial Redialer
+	// NoProgramStatus keeps all program status sequences (OSC 7501) from
+	// the terminal of this client: the reports of the session, the records
+	// that the daemon gives at attach, and the clear when a session leaves
+	// the screen. It is the program-status setting of the user, for a
+	// terminal that does not ignore the sequence as it must.
+	//
+	// The setting of the session itself is not sufficient. It stops the
+	// reports of that session only, and the session can be older than the
+	// setting or run on a different machine.
+	NoProgramStatus bool
+}
+
+// leaveSeq returns what the client writes to its terminal each time a
+// session leaves the screen (see sessionLeaveSeq).
+func (o AttachOptions) leaveSeq() string {
+	if o.NoProgramStatus {
+		return terminalResetSeq
+	}
+	return sessionLeaveSeq
 }
 
 // Redialer opens a fresh connection to a daemon. It returns the frame
@@ -178,6 +197,12 @@ type clientConn struct {
 	// last word: a frame that was in flight cannot arrive after it and set
 	// a mode or a status record again.
 	outMu sync.Mutex
+	// statusFilter takes the program status sequences out of the session
+	// output (see AttachOptions.NoProgramStatus). It is nil when the
+	// terminal gets them, which is the default. outMu guards it and
+	// filtered, the buffer for its result.
+	statusFilter *osc7501.Tracker
+	filtered     []byte
 
 	endedCh   chan struct{}
 	endedOnce sync.Once
@@ -501,6 +526,10 @@ func (c *clientConn) writeSessionOutput(p []byte) error {
 	if !c.attached.Load() {
 		return nil
 	}
+	if c.statusFilter != nil {
+		c.filtered = c.statusFilter.Filter(c.filtered[:0], p)
+		p = c.filtered
+	}
 	_, err := os.Stdout.Write(p)
 	return err
 }
@@ -510,6 +539,11 @@ func (c *clientConn) writeSessionOutput(p []byte) error {
 func (c *clientConn) leaveSession() {
 	c.outMu.Lock()
 	c.attached.Store(false)
+	if c.statusFilter != nil {
+		// The next session is a new stream. The start of a sequence that
+		// this session did not complete is not a part of it.
+		c.statusFilter = osc7501.NewTracker()
+	}
 	c.outMu.Unlock()
 }
 
@@ -949,6 +983,9 @@ func (r clientRun) survives() bool {
 // disturbing the screen.
 func runClientSession(ctx context.Context, rw io.ReadWriter, opts AttachOptions, localTerm TerminalInfo) (run clientRun, err error) {
 	conn := newClientConn(rw)
+	if opts.NoProgramStatus {
+		conn.statusFilter = osc7501.NewTracker()
+	}
 	conn.terminal = localTerm
 	run.terminal = localTerm
 	go conn.readLoop()
@@ -1250,7 +1287,7 @@ func runAttached(ctx context.Context, conn *clientConn, opts AttachOptions) (att
 		return attachOutcome{}, fmt.Errorf("daemon: raw mode: %w", err)
 	}
 	restore := func() {
-		_, _ = os.Stdout.WriteString(sessionLeaveSeq)
+		_, _ = os.Stdout.WriteString(opts.leaveSeq())
 		_ = term.Restore(stdinFD, oldState)
 	}
 	defer restore()

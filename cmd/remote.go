@@ -66,7 +66,8 @@ Ctrl-] s picks another session, Ctrl-] w lists every paired host.`,
 		case remoteHost != "":
 			_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "Deprecated: use 'kit session attach --host' to attach to remote sessions.")
 			return daemon.RunHost(ctx, remoteHost, daemon.AttachOptions{
-				Pick: localPicker,
+				Pick:            localPicker,
+				NoProgramStatus: programStatusOff(),
 			})
 		default:
 			return cmd.Help()

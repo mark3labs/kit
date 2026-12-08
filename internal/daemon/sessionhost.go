@@ -247,8 +247,8 @@ func (h *sessionHost) start() error {
 // watching — and a pump that stopped when the socket dropped would block
 // the child on a full PTY buffer until someone reattached.
 func (h *sessionHost) pump() {
-	buf := make([]byte, chunkSize)
-	var kept []byte
+	buf := make([]byte, outputReadSize)
+	var kept, live []byte
 	for {
 		n, err := h.ptmx.Read(buf)
 		if n > 0 {
@@ -260,9 +260,17 @@ func (h *sessionHost) pump() {
 			// again: a question that was answered an hour ago. So the
 			// reports go to the record set and not into the scrollback.
 			// The daemon gives the records to each client that attaches.
-			kept = h.status.Filter(kept[:0], chunk)
+			//
+			// The daemon gets all of the output. But a read can end in
+			// the middle of a report, and replayStatus writes to the same
+			// link: its frame between the two halves would stop the
+			// report. So each frame has only complete reports (see
+			// osc7501.Tracker.Relay).
+			kept, live = h.status.FilterRelay(kept[:0], live[:0], chunk)
 			h.scroll.Write(kept)
-			h.send(Frame{Type: FrameData, Payload: chunk})
+			if len(live) > 0 {
+				h.send(Frame{Type: FrameData, Payload: live})
+			}
 		}
 		if err != nil {
 			h.finish()
@@ -382,10 +390,14 @@ func (h *sessionHost) serve(ctx context.Context, conn net.Conn) {
 // nothing more.
 //
 // The replay goes into the output stream, where the daemon reads reports
-// already, so the link needs no new frame. The pump can send a newer report
-// at the same time, and the replay that comes after it would put the older
-// record back. Thus the version is compared after the send, and the replay
-// is sent again if a report came in between.
+// already, so the link needs no new frame. Two things keep the stream correct:
+//
+//   - A frame of the pump never ends in the middle of a report, so a frame
+//     of the replay cannot stop one.
+//   - The pump can send a newer report at the same time, and the replay that
+//     comes after it would put the older record back. Thus the version is
+//     compared after the send, and the replay is sent again if a report came
+//     in between.
 func (h *sessionHost) replayStatus() {
 	if len(h.status.Records()) == 0 {
 		// A report that comes from now on goes out through the pump.
