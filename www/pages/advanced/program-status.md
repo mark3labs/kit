@@ -56,6 +56,10 @@ different device. Kit thus keeps the text general. It contains the name of a
 tool, and it never contains the arguments of the tool, your prompt, the
 question of a prompt or text from the model.
 
+The name of a tool is in the text only if it is a tool that Kit gave to the
+model. If the model calls a tool that does not exist, the name is text from
+the model, and the report says `1 tool`.
+
 The text of a failed turn is a general cause: `Rate limit`,
 `Authentication failed`, `Provider not available`, `Context window full` or
 `Request refused`. It is empty when Kit does not know the cause. The text of
@@ -116,6 +120,9 @@ The setting has an effect in two places:
   output before it writes to your terminal. Your terminal thus gets none from
   a session that still sends reports: a session that is older than the
   setting, or a session on a paired host.
+
+`kit remote` does not read `.kit.yml`. For its client, use the environment
+variable.
 
 The session picker gets the state from the daemon and not from your terminal.
 It continues to show the state of each session that sends reports.

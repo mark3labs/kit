@@ -94,11 +94,17 @@ type Report struct {
 // the protocol does not permit: a state that is not known, or an ID that is
 // not correct. The texts are made safe with CleanText before they are sent.
 func Encode(r Report) string {
-	return encode(r, -1)
+	return encode(r, -1, CleanText)
 }
 
-// encode is Encode with a progress value. A progress below zero is absent.
-func encode(r Report, progress int) string {
+// asReceived is the text function for a record that a Tracker keeps. The
+// parser accepted that text, so it goes out again unchanged.
+func asReceived(s string, _ int) string { return s }
+
+// encode is Encode with a progress value and a text function. A progress
+// below zero is absent. text makes Title and Msg ready to send: CleanText for
+// a new report, asReceived for a record that is sent again.
+func encode(r Report, progress int, text func(s string, maxBytes int) string) string {
 	if !validState(r.State) || (r.ID != "" && !ValidID(r.ID)) {
 		return ""
 	}
@@ -125,10 +131,10 @@ func encode(r Report, progress int) string {
 		if validName(r.App, maxAppBytes) {
 			pair("app", r.App)
 		}
-		if title := CleanText(r.Title, MaxTitleBytes); title != "" {
+		if title := text(r.Title, MaxTitleBytes); title != "" {
 			pair("title", base64.StdEncoding.EncodeToString([]byte(title)))
 		}
-		if msg := CleanText(r.Msg, MaxMsgBytes); msg != "" {
+		if msg := text(r.Msg, MaxMsgBytes); msg != "" {
 			pair("msg", base64.StdEncoding.EncodeToString([]byte(msg)))
 		}
 	}

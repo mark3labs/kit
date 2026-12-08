@@ -226,6 +226,9 @@ type remoteSession struct {
 	mu      sync.Mutex
 	name    string             // user-set display name, empty until renamed
 	clients map[uint32]winSize // attached wire ids -> last known size (0,0 = unknown)
+	// links has the statusLink of each attached client: the order of the
+	// output and the status replays to that client.
+	links map[uint32]*statusLink
 }
 
 // setName records a user-supplied display name.
@@ -299,44 +302,21 @@ func (t *sessionTable) sendTermModes(s *remoteSession, wire uint32) {
 // before. It goes to the asking client only.
 //
 // The session's output goes to the same client from a different goroutine
-// (see watchSession). Two things keep the two in order:
+// (see watchSession). Two things keep the terminal correct:
 //
 //   - A frame of output never ends in the middle of a report, so a frame of
 //     this replay cannot stop one.
-//   - A report in the output can be newer than this replay and arrive before
-//     it; the replay would then put the older record back. Thus the version
-//     is compared after the write, and the replay is sent again if a report
-//     came in between.
+//   - The replay and the output go through the statusLink of the client. The
+//     terminal thus gets each report one time, in the order in which the
+//     daemon got it.
 func (t *sessionTable) sendProgramStatus(s *remoteSession, wire uint32) {
 	if s.status == nil {
 		return
 	}
-	for range statusReplayTries {
-		// A full record set is larger than one frame. Each part has only
-		// complete reports, so the output of the session can go between two
-		// parts.
-		parts, version := s.status.Replay(chunkSize)
-		for _, part := range parts {
-			if err := t.writeTo(Frame{Type: FrameData, Session: wire, Payload: part}); err != nil {
-				return
-			}
-		}
-		if s.status.Version() == version {
-			return
-		}
-	}
+	s.statusLink(wire).writeReplay(s.status, func(part []byte) error {
+		return t.writeTo(Frame{Type: FrameData, Session: wire, Payload: part})
+	})
 }
-
-// outputReadSize is the size of one read of session output. A Tracker can
-// hold back the start of a report from one read and give it with the next
-// one. With those bytes, the output for one frame is not larger than
-// chunkSize.
-const outputReadSize = chunkSize - osc7501.MaxSequenceBytes
-
-// statusReplayTries bounds the replays of program status records for one
-// request. A second try is necessary only when a report arrives during the
-// first one. The limit is for a child that sends reports without a stop.
-const statusReplayTries = 3
 
 // programStatus returns the state of the session for the session list: the
 // record that tells the user most (see osc7501.Tracker.Summary).
@@ -374,6 +354,7 @@ func (s *remoteSession) detachClient(wire uint32) (winSize, int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.clients, wire)
+	delete(s.links, wire)
 	return minSizeLocked(s.clients), len(s.clients)
 }
 
@@ -402,6 +383,29 @@ func (s *remoteSession) clientIDs() []uint32 {
 		ids = append(ids, id)
 	}
 	return ids
+}
+
+// statusLink returns the link of one client: the lock and the state that
+// keep the output and the status replays to that client in order.
+//
+// A client that is attached keeps its link until it detaches. A wire that is
+// not attached gets a link of its own for one use: nothing else writes
+// session output to it.
+func (s *remoteSession) statusLink(wire uint32) *statusLink {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, attached := s.clients[wire]; !attached {
+		return &statusLink{}
+	}
+	link, ok := s.links[wire]
+	if !ok {
+		if s.links == nil {
+			s.links = make(map[uint32]*statusLink)
+		}
+		link = &statusLink{}
+		s.links[wire] = link
+	}
+	return link
 }
 
 // minSizeLocked computes the minimum nonzero size across clients. All-zero
@@ -1106,35 +1110,40 @@ func (t *sessionTable) watchSession(s *remoteSession) {
 	// every attached client (shared view).
 	go func(sess *remoteSession) {
 		buf := make([]byte, outputReadSize)
-		var live []byte
+		var out statusOutput
 		for {
 			n, err := sess.io.Read(buf)
 			if n > 0 {
-				out := buf[:n]
 				// Watch the stream for terminal modes on the way past.
 				// The next client to attach is handed them; it will
 				// never see the sequences themselves, because the child
 				// sends each one once.
 				if sess.modes != nil {
-					sess.modes.Feed(out)
+					sess.modes.Feed(buf[:n])
 				}
 				// The program status reports are read on the way past
-				// too, before the output goes to the clients: a replay
-				// to a client that attaches relies on that order. The
-				// replay also relies on frames that have only complete
-				// reports. A read can end in the middle of one, so the
-				// start of a report waits for its end (see
-				// osc7501.Tracker.Relay).
-				if sess.status != nil {
-					live = sess.status.Relay(live[:0], out)
-					out = live
+				// too, before the output goes to the clients. A client
+				// that attaches gets the records in a replay, from a
+				// different goroutine, and its terminal must get each
+				// report one time and in order. For that:
+				//
+				//   - A frame has only complete reports. A read can end
+				//     in the middle of one, so the start of a report
+				//     waits for its end (see osc7501.Tracker.Relay).
+				//   - The frame goes through the statusLink of each
+				//     client, which leaves out reports that the client
+				//     got in a replay already.
+				if sess.status == nil {
+					out = statusOutput{live: buf[:n]}
+				} else {
+					out = readStatusOutput(sess.status, out.live, out.kept, buf[:n])
 				}
-				if len(out) > 0 {
-					for _, wire := range sess.clientIDs() {
-						// Write errors mean the tunnel is gone; the
-						// restart loop takes over from here.
-						_ = t.writeTo(Frame{Type: FrameData, Session: wire, Payload: out})
-					}
+				for _, wire := range sess.clientIDs() {
+					// Write errors mean the tunnel is gone; the restart
+					// loop takes over from here.
+					sess.statusLink(wire).writeOutput(out, sess.status, func(p []byte) error {
+						return t.writeTo(Frame{Type: FrameData, Session: wire, Payload: p})
+					})
 				}
 			}
 			if err != nil {

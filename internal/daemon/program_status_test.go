@@ -127,91 +127,26 @@ func TestProgramStatusReplayOfALargeSet(t *testing.T) {
 	}
 }
 
-// reportOnWrite is a client connection during whose writes the child of the
-// session reports again.
-type reportOnWrite struct {
-	lockedBuffer
-	mu      sync.Mutex
-	reports []func()
-}
-
-func (w *reportOnWrite) Write(p []byte) (int, error) {
-	n, err := w.lockedBuffer.Write(p)
-	w.mu.Lock()
-	var report func()
-	if len(w.reports) > 0 {
-		report, w.reports = w.reports[0], w.reports[1:]
-	}
-	w.mu.Unlock()
-	if report != nil {
-		report()
-	}
-	return n, err
-}
-
-// The output of the session goes to the client from a different goroutine. A
-// report that arrives during the replay can get to the client first, and the
-// replay then puts the older record back. The replay must be sent again.
-func TestProgramStatusReplayIsNotTheOlderWord(t *testing.T) {
-	table := newTestTable(t)
-	sess := statusSession(table, 1, statusWorking)
-	done := osc7501.Report{State: osc7501.StateDone, App: "kit"}
-
-	buf := &reportOnWrite{}
-	buf.reports = []func(){func() { sess.status.Feed([]byte(osc7501.Encode(done))) }}
-	conn := table.conns.addLocal(newFrameSink(buf))
-
-	table.sendProgramStatus(sess, conn.id)
-
-	payloads := readDataFrames(t, buf)
-	if len(payloads) != 2 {
-		t.Fatalf("%d replays, want 2", len(payloads))
-	}
-	terminal := osc7501.NewTracker()
-	// The newer report got to the client first, then the two replays.
-	terminal.Feed([]byte(osc7501.Encode(done)))
-	for _, p := range payloads {
-		terminal.Feed(p)
-	}
-	if root, _ := terminal.Root(); root.State != osc7501.StateDone {
-		t.Fatalf("the terminal has %+v, want done", root)
-	}
-}
-
-// A child that reports without a stop cannot keep the daemon in the replay.
-func TestProgramStatusReplayHasALimit(t *testing.T) {
-	table := newTestTable(t)
-	sess := statusSession(table, 1, statusWorking)
-
-	buf := &reportOnWrite{}
-	for i := range 10 {
-		state := osc7501.StateWorking
-		if i%2 == 0 {
-			state = osc7501.StateIdle
-		}
-		buf.reports = append(buf.reports, func() {
-			sess.status.Feed([]byte(osc7501.Encode(osc7501.Report{State: state, App: "kit"})))
-		})
-	}
-	conn := table.conns.addLocal(newFrameSink(buf))
-
-	table.sendProgramStatus(sess, conn.id)
-	if payloads := readDataFrames(t, buf); len(payloads) != statusReplayTries {
-		t.Fatalf("%d replays, want %d", len(payloads), statusReplayTries)
-	}
-}
-
 // sharedBuffer is a client connection that the test reads while the daemon
 // writes to it.
 type sharedBuffer struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
+	// duringWrite, if it is set, runs one time in the middle of the next
+	// write: the daemon has started the write and has not completed it.
+	duringWrite func()
 }
 
 func (b *sharedBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
+	hook := b.duringWrite
+	b.duringWrite = nil
+	n, err := b.buf.Write(p)
+	b.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	return n, err
 }
 
 // data returns the session output that the client got until now.
@@ -286,6 +221,82 @@ func TestWatchSessionReadsTheProgramStatus(t *testing.T) {
 	}
 }
 
+// watchedSession is a session whose output the test writes, with one client
+// that is attached. The daemon reads the output and gives it to the client,
+// as for a real session.
+type watchedSession struct {
+	table *sessionTable
+	sess  *remoteSession
+	wire  uint32
+	buf   *sharedBuffer
+	out   *io.PipeWriter
+	ended chan struct{}
+}
+
+func newWatchedSession(t *testing.T, reports ...osc7501.Report) *watchedSession {
+	t.Helper()
+	table := newTestTable(t)
+	// The table is closing: the end of this session must not retire it.
+	table.closing.Store(true)
+
+	r, w := io.Pipe()
+	ws := &watchedSession{table: table, buf: &sharedBuffer{}, out: w, ended: make(chan struct{})}
+	ws.sess = statusSession(table, 1, reports...)
+	ws.sess.io = &streamIO{r: r, ended: ws.ended}
+	ws.wire = table.conns.addLocal(newFrameSink(ws.buf)).id
+	ws.sess.attachClient(ws.wire, winSize{80, 24})
+	table.watchSession(ws.sess)
+	t.Cleanup(func() {
+		// The end of the stream stops the reader.
+		_ = w.Close()
+		close(ws.ended)
+	})
+	return ws
+}
+
+// write gives the daemon one read of session output.
+func (ws *watchedSession) write(t *testing.T, part string) {
+	t.Helper()
+	if _, err := ws.out.Write([]byte(part)); err != nil {
+		t.Fatalf("write session output: %v", err)
+	}
+}
+
+// await waits until the client has exactly want.
+func (ws *watchedSession) await(t *testing.T, want string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for ws.buf.data(t) != want {
+		if time.Now().After(deadline) {
+			t.Fatalf("the client got %q, want %q", ws.buf.data(t), want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// awaitRecord waits until the daemon has a record with the ID and the state.
+func (ws *watchedSession) awaitRecord(t *testing.T, id string, state osc7501.State) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if slices.ContainsFunc(ws.sess.status.Records(), func(r osc7501.Record) bool { return r.ID == id && r.State == state }) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the daemon has %+v, want the record %q with the state %q", ws.sess.status.Records(), id, state)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// terminal returns the records of a terminal that got what the client got.
+func (ws *watchedSession) terminal(t *testing.T) *osc7501.Tracker {
+	t.Helper()
+	terminal := osc7501.NewTracker()
+	terminal.Feed([]byte(ws.buf.data(t)))
+	return terminal
+}
+
 // A read of the session output can end in the middle of a report, and a
 // client can attach at that moment. The replay to that client then goes out
 // between the two reads. If the client had the first half of the report
@@ -293,59 +304,121 @@ func TestWatchSessionReadsTheProgramStatus(t *testing.T) {
 // older state from the replay, for example "working" for a session that
 // waits for an approval. So the start of a report waits for its end.
 func TestProgramStatusReplayBetweenTwoReadsOfAReport(t *testing.T) {
-	table := newTestTable(t)
-	// The table is closing: the end of this session must not retire it.
-	table.closing.Store(true)
-
-	r, w := io.Pipe()
-	ended := make(chan struct{})
-	sess := statusSession(table, 1, statusWorking)
-	sess.io = &streamIO{r: r, ended: ended}
-
-	var buf sharedBuffer
-	conn := table.conns.addLocal(newFrameSink(&buf))
-	sess.attachClient(conn.id, winSize{80, 24})
-	table.watchSession(sess)
-
-	write := func(part string) {
-		t.Helper()
-		if _, err := w.Write([]byte(part)); err != nil {
-			t.Fatalf("write session output: %v", err)
-		}
-	}
-	await := func(want string) {
-		t.Helper()
-		deadline := time.Now().Add(5 * time.Second)
-		for buf.data(t) != want {
-			if time.Now().After(deadline) {
-				t.Fatalf("the client got %q, want %q", buf.data(t), want)
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
-	}
+	ws := newWatchedSession(t, statusWorking)
 
 	report := osc7501.Encode(statusBlocked)
 	half := len(report) / 2
-	write("before " + report[:half])
+	ws.write(t, "before "+report[:half])
 	// The client has the output up to the report, and no part of the report.
-	await("before ")
+	ws.await(t, "before ")
 
-	table.sendProgramStatus(sess, conn.id)
+	ws.table.sendProgramStatus(ws.sess, ws.wire)
 	replay := osc7501.ClearAll + osc7501.Encode(statusWorking)
-	await("before " + replay)
+	ws.await(t, "before "+replay)
 
-	write(report[half:] + " after")
-	_ = w.Close()
-	close(ended)
-	await("before " + replay + report + " after")
+	ws.write(t, report[half:]+" after")
+	ws.await(t, "before "+replay+report+" after")
 
-	terminal := osc7501.NewTracker()
-	terminal.Feed([]byte(buf.data(t)))
-	if got, want := terminal.Records(), sess.status.Records(); !slices.Equal(got, want) {
+	terminal := ws.terminal(t)
+	if got, want := terminal.Records(), ws.sess.status.Records(); !slices.Equal(got, want) {
 		t.Fatalf("the terminal has %+v, the daemon has %+v", got, want)
 	}
 	if root, ok := terminal.Root(); !ok || root.Report != statusBlocked {
 		t.Fatalf("the terminal has %+v, want the report that came in two reads", root)
+	}
+}
+
+// The output of the session goes to the client from a different goroutine. A
+// report that the daemon gets while it writes a replay is not in that replay.
+// It must get to the client after the replay, or the replay puts the older
+// record back.
+func TestProgramStatusReportDuringAReplayComesAfterIt(t *testing.T) {
+	ws := newWatchedSession(t, statusWorking)
+	done := osc7501.Encode(osc7501.Report{State: osc7501.StateDone, App: "kit"})
+
+	// In the middle of the write of the replay, the child reports "done",
+	// and the daemon reads the report.
+	ws.buf.mu.Lock()
+	ws.buf.duringWrite = func() {
+		ws.write(t, done)
+		ws.awaitRecord(t, "", osc7501.StateDone)
+	}
+	ws.buf.mu.Unlock()
+
+	ws.table.sendProgramStatus(ws.sess, ws.wire)
+
+	ws.await(t, osc7501.ClearAll+osc7501.Encode(statusWorking)+done)
+	if root, _ := ws.terminal(t).Root(); root.State != osc7501.StateDone {
+		t.Fatalf("the terminal has %+v, want done", root)
+	}
+}
+
+// The daemon reads a report before it writes the report to a client. A
+// replay to that client can go out between the two, and it has the report
+// already. If the report came a second time after the replay, a terminal with
+// a full record set would lose a record: a record that came and went in that
+// output removes the oldest one, and the replay does not come again. So the
+// output goes without the reports that the client got in the replay.
+func TestProgramStatusReportInAReplayIsNotSentAgain(t *testing.T) {
+	ws := newWatchedSession(t)
+	for i := 1; i < osc7501.MaxRecords; i++ {
+		ws.sess.status.Feed([]byte(osc7501.Encode(osc7501.Report{State: osc7501.StateIdle, ID: fmt.Sprintf("job/%d", i)})))
+	}
+
+	// The daemon cannot write to the client now: a replay has the link.
+	link := ws.sess.statusLink(ws.wire)
+	link.mu.Lock()
+	// One record comes and goes, and one more stays: the set is full.
+	x := osc7501.Report{State: osc7501.StateWorking, ID: "x"}
+	y := osc7501.Report{State: osc7501.StateWorking, ID: "y"}
+	ws.write(t, "one "+osc7501.Encode(x)+osc7501.Encode(osc7501.Report{State: osc7501.StateClear, ID: "x"})+osc7501.Encode(y)+" two")
+	ws.awaitRecord(t, "y", osc7501.StateWorking)
+
+	link.writeReplayLocked(ws.sess.status, func(part []byte) error {
+		return ws.table.writeTo(Frame{Type: FrameData, Session: ws.wire, Payload: part})
+	})
+	link.mu.Unlock()
+
+	parts, _ := ws.sess.status.Replay(chunkSize)
+	replay := string(bytes.Join(parts, nil))
+	ws.await(t, replay+"one  two")
+	terminal := ws.terminal(t)
+	if got, want := terminal.Records(), ws.sess.status.Records(); !slices.Equal(got, want) {
+		t.Fatalf("the terminal has %d records, the daemon has %d", len(got), len(want))
+	}
+	if len(terminal.Records()) != osc7501.MaxRecords {
+		t.Fatalf("the terminal has %d records, want a full set", len(terminal.Records()))
+	}
+
+	// A report that comes after the replay goes to the client as it is.
+	done := osc7501.Encode(osc7501.Report{State: osc7501.StateDone, ID: "y"})
+	ws.write(t, done)
+	ws.await(t, replay+"one  two"+done)
+}
+
+// Output without its reports can still have a full reset of the terminal.
+// After a replay, that reset removes the records that the replay gave. The
+// client must then get the records again.
+func TestProgramStatusFullResetAfterAReplayGivesTheRecordsAgain(t *testing.T) {
+	ws := newWatchedSession(t, statusWorking)
+
+	// The daemon cannot write to the client now: a replay has the link.
+	link := ws.sess.statusLink(ws.wire)
+	link.mu.Lock()
+	y := osc7501.Report{State: osc7501.StateWorking, ID: "y"}
+	ws.write(t, "one \x1bc"+osc7501.Encode(y)+" two")
+	ws.awaitRecord(t, "y", osc7501.StateWorking)
+
+	link.writeReplayLocked(ws.sess.status, func(part []byte) error {
+		return ws.table.writeTo(Frame{Type: FrameData, Session: ws.wire, Payload: part})
+	})
+	link.mu.Unlock()
+
+	replay := osc7501.ClearAll + osc7501.Encode(y)
+	ws.await(t, replay+"one \x1bc two"+replay)
+	terminal := ws.terminal(t)
+	if got, want := terminal.Records(), ws.sess.status.Records(); !slices.Equal(got, want) || len(got) != 1 {
+		t.Fatalf("the terminal has %+v, the daemon has %+v", got, want)
 	}
 }
 

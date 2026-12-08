@@ -4,6 +4,7 @@ package daemon
 
 import (
 	"bytes"
+	"fmt"
 	"net"
 	"os"
 	"slices"
@@ -189,7 +190,12 @@ func TestSessionHostSendsEachReportInOneFrame(t *testing.T) {
 	write(osc7501.Encode(statusWorking) + "start")
 	awaitScrollback(t, h, "start")
 
-	go h.serve(t.Context(), server)
+	// serve returns when its replay is on the link.
+	served := make(chan struct{})
+	go func() {
+		h.serve(t.Context(), server)
+		close(served)
+	}()
 	if frame, err := ReadFrame(daemon); err != nil || frame.Type != FrameHello {
 		t.Fatalf("first frame = %#x (%v), want the hello", frame.Type, err)
 	}
@@ -199,6 +205,7 @@ func TestSessionHostSendsEachReportInOneFrame(t *testing.T) {
 		t.Fatalf("second frame = %q, want the records", got)
 	}
 	learned.Feed([]byte(replay))
+	<-served
 
 	// The first half of a report: the daemon gets the text before it only.
 	report := osc7501.Encode(statusBlocked)
@@ -213,12 +220,18 @@ func TestSessionHostSendsEachReportInOneFrame(t *testing.T) {
 	}
 	learned.Feed(got)
 
-	// A replay at this moment.
-	go h.replayStatus()
+	// A replay at this moment. The second half comes only when the replay
+	// is complete, so that the order of the two frames is sure.
+	replayed := make(chan struct{})
+	go func() {
+		h.replayStatus()
+		close(replayed)
+	}()
 	if got := readData(t, daemon); string(got) != replay {
 		t.Fatalf("frame after the first half = %q, want the replay", got)
 	}
 	learned.Feed([]byte(replay))
+	<-replayed
 
 	// The second half: the report comes in one piece.
 	write(report[half:] + " after")
@@ -243,5 +256,55 @@ func TestSessionHostSendsEachReportInOneFrame(t *testing.T) {
 	awaitScrollback(t, h, "after")
 	if got := string(h.scroll.Bytes()); got != "startbefore  after" {
 		t.Fatalf("scrollback = %q, want the text with no reports", got)
+	}
+}
+
+// The pump reads a report before it sends the report to the daemon. A daemon
+// can connect between the two, and its replay has the report already. If the
+// report came a second time after the replay, a daemon with a full record set
+// would lose a record. So the frame goes without the reports that the daemon
+// got in the replay.
+func TestSessionHostDoesNotSendAReportASecondTimeAfterAReplay(t *testing.T) {
+	h, tty, daemon, server := ptySessionHost(t)
+	for i := 1; i < osc7501.MaxRecords; i++ {
+		h.status.Feed([]byte(osc7501.Encode(osc7501.Report{State: osc7501.StateIdle, ID: fmt.Sprintf("job/%d", i)})))
+	}
+
+	// The pump cannot send now: a replay has the link.
+	h.link.mu.Lock()
+	// One record comes and goes, and one more stays: the set is full.
+	x := osc7501.Report{State: osc7501.StateWorking, ID: "x"}
+	y := osc7501.Report{State: osc7501.StateWorking, ID: "y"}
+	output := "one " + osc7501.Encode(x) + osc7501.Encode(osc7501.Report{State: osc7501.StateClear, ID: "x"}) + osc7501.Encode(y) + " two"
+	if _, err := tty.Write([]byte(output)); err != nil {
+		t.Fatalf("write child output: %v", err)
+	}
+	awaitScrollback(t, h, " two")
+
+	// A daemon connects, and its replay goes first.
+	h.mu.Lock()
+	h.sink = newFrameSink(server)
+	h.mu.Unlock()
+	go func() {
+		h.link.writeReplayLocked(h.status, h.sendData)
+		h.link.mu.Unlock()
+	}()
+
+	parts, _ := h.status.Replay(chunkSize)
+	want := string(bytes.Join(parts, nil)) + "one  two"
+	var got []byte
+	for len(got) < len(want) {
+		got = append(got, readData(t, daemon)...)
+	}
+	if string(got) != want {
+		t.Fatalf("the daemon got %q, want the replay and the output with no reports", got)
+	}
+	learned := osc7501.NewTracker()
+	learned.Feed(got)
+	if got, want := learned.Records(), h.status.Records(); !slices.Equal(got, want) {
+		t.Fatalf("the daemon has %d records, the host has %d", len(got), len(want))
+	}
+	if len(learned.Records()) != osc7501.MaxRecords {
+		t.Fatalf("the daemon has %d records, want a full set", len(learned.Records()))
 	}
 }

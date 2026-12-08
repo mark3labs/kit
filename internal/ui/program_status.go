@@ -3,6 +3,7 @@ package ui
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -53,6 +54,10 @@ type programStatusState struct {
 	// something in the TUI. outcomeMsg is the text of a failure.
 	outcome    osc7501.State
 	outcomeMsg string
+	// notATool has the names that the model gave to a tool call and that
+	// are not the name of a tool, so that the list of tools is read again
+	// only one time for each name. See knownToolName.
+	notATool map[string]struct{}
 }
 
 // programStatusSeq is the type of the sequences that this file gives to
@@ -158,8 +163,13 @@ func (m *AppModel) noteTurnOutcome(msg tea.Msg) {
 // The text of the error itself is not sent. It comes from the provider or
 // the network, and it can contain an address with the name of an account or
 // with a key, or a part of the request. The transcript shows all of it.
+//
+// The cause is the class that the error has in its chain, and nothing is
+// read from its text here. The SDK gives a class to the error of a turn, and
+// the app gives one to a compaction that the provider failed (see
+// app.CompactErrorEvent). An error with no class has no text: for example an
+// extension that cancelled a compaction, whatever its reason says.
 func errorStatusText(err error) string {
-	err = kit.ClassifyProviderError(err)
 	switch {
 	case err == nil:
 		return ""
@@ -312,15 +322,49 @@ func (m *AppModel) workingStatusText() string {
 	if !ok {
 		return ""
 	}
-	switch names := namer.ActiveToolNames(); len(names) {
-	case 0:
+	switch names := namer.ActiveToolNames(); {
+	case len(names) == 0:
 		return ""
-	case 1:
+	case len(names) == 1 && m.knownToolName(names[0]):
 		return names[0]
+	case len(names) == 1:
+		return "1 tool"
 	default:
 		return fmt.Sprintf("%d tools", len(names))
 	}
 }
+
+// knownToolName reports whether name is the name of a tool that Kit gave to
+// the model.
+//
+// The name of a tool call is text from the model. The model can call a tool
+// that does not exist, and the name is then any text that the model wrote.
+// The stream shows the call all the same, but a report must not have text
+// from the model. So only the name of a real tool goes into a report.
+func (m *AppModel) knownToolName(name string) bool {
+	if slices.Contains(m.toolNames, name) {
+		return true
+	}
+	// The tool can be newer than the list: an extension or an MCP server
+	// added it. Read the list again, one time for each name.
+	st := &m.programStatus
+	if _, asked := st.notATool[name]; asked {
+		return false
+	}
+	m.refreshToolNames()
+	if slices.Contains(m.toolNames, name) {
+		return true
+	}
+	if st.notATool == nil || len(st.notATool) >= maxNotAToolNames {
+		st.notATool = make(map[string]struct{})
+	}
+	st.notATool[name] = struct{}{}
+	return false
+}
+
+// maxNotAToolNames is the limit for programStatusState.notATool. A model
+// that makes a new name for each call must not make the set grow.
+const maxNotAToolNames = 64
 
 // parentConversationPane returns the pane of the parent agent, also while a
 // subagent pane is shown. The root record is about the parent agent.

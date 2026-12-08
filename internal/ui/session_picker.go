@@ -332,7 +332,11 @@ func (m *sessionPickerModel) renderRow(item PopupItem, innerWidth int, isCursor 
 	// The name and the path are cut by columns, not by characters: a wide
 	// character is two columns, and a row that is wider than the list
 	// pushes the status out of view.
-	avail := max(innerWidth-2-rightW-2, 10)
+	//
+	// The head keeps ten columns in a narrow row, with a gap of one column
+	// in place of two. It does not keep columns that the row does not have.
+	leftW := innerWidth - 2 - rightW
+	avail := max(leftW-2, min(10, leftW-1), 1)
 	head := ansi.Truncate(sessionHead(e), avail, "…")
 	path := ""
 	if e.Cwd != "" {
@@ -348,8 +352,10 @@ func (m *sessionPickerModel) renderRow(item PopupItem, innerWidth int, isCursor 
 	}
 	spacing := max(innerWidth-2-lipgloss.Width(left)-rightW, 1)
 
+	// A list that is narrower than the parts of the row that have a fixed
+	// width cuts the row at the right: a row is never wider than the list.
 	if isCursor {
-		return indicator + left + strings.Repeat(" ", spacing) + status + statusSep + right
+		return ansi.Truncate(indicator+left+strings.Repeat(" ", spacing)+status+statusSep+right, innerWidth, "")
 	}
 
 	headStyle := lipgloss.NewStyle().Foreground(theme.Text).Background(theme.Background)
@@ -367,7 +373,7 @@ func (m *sessionPickerModel) renderRow(item PopupItem, innerWidth int, isCursor 
 		statusStyle := lipgloss.NewStyle().Foreground(sessionStatusColor(e.State, theme)).Background(theme.Background)
 		out += statusStyle.Render(status)
 	}
-	return out + mutedStyle.Render(statusSep+right)
+	return ansi.Truncate(out+mutedStyle.Render(statusSep+right), innerWidth, "")
 }
 
 // sessionStatus is the mark and the text for the program status of a

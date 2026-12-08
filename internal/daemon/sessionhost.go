@@ -188,6 +188,8 @@ type sessionHost struct {
 	// this copy is for a daemon that connects later and did not see the
 	// reports. See replayStatus.
 	status *osc7501.Tracker
+	// link keeps the output and the status replays to the daemon in order.
+	link statusLink
 
 	mu   sync.Mutex
 	name string
@@ -248,7 +250,7 @@ func (h *sessionHost) start() error {
 // the child on a full PTY buffer until someone reattached.
 func (h *sessionHost) pump() {
 	buf := make([]byte, outputReadSize)
-	var kept, live []byte
+	var out statusOutput
 	for {
 		n, err := h.ptmx.Read(buf)
 		if n > 0 {
@@ -261,16 +263,19 @@ func (h *sessionHost) pump() {
 			// reports go to the record set and not into the scrollback.
 			// The daemon gives the records to each client that attaches.
 			//
-			// The daemon gets all of the output. But a read can end in
-			// the middle of a report, and replayStatus writes to the same
-			// link: its frame between the two halves would stop the
-			// report. So each frame has only complete reports (see
-			// osc7501.Tracker.Relay).
-			kept, live = h.status.FilterRelay(kept[:0], live[:0], chunk)
-			h.scroll.Write(kept)
-			if len(live) > 0 {
-				h.send(Frame{Type: FrameData, Payload: live})
-			}
+			// The daemon gets all of the output. But replayStatus writes
+			// to the same link from a different goroutine, and the daemon
+			// must get each report one time and in order. For that:
+			//
+			//   - A frame has only complete reports. A read can end in
+			//     the middle of one, and a frame of the replay between
+			//     the two halves would stop it (see
+			//     osc7501.Tracker.Relay).
+			//   - The frame goes through the statusLink, which leaves
+			//     out reports that the daemon got in a replay already.
+			out = readStatusOutput(h.status, out.live, out.kept, chunk)
+			h.scroll.Write(out.kept)
+			h.link.writeOutput(out, h.status, h.sendData)
 		}
 		if err != nil {
 			h.finish()
@@ -394,26 +399,27 @@ func (h *sessionHost) serve(ctx context.Context, conn net.Conn) {
 //
 //   - A frame of the pump never ends in the middle of a report, so a frame
 //     of the replay cannot stop one.
-//   - The pump can send a newer report at the same time, and the replay that
-//     comes after it would put the older record back. Thus the version is
-//     compared after the send, and the replay is sent again if a report came
-//     in between.
+//   - The replay and the frames of the pump go through one statusLink. The
+//     daemon thus gets each report one time, in the order in which the host
+//     got it.
+//
+// The link is the same for each daemon that connects, one after the other. A
+// frame that is left out for one daemon is thus never lost for the next one:
+// the next daemon gets a replay of its own, and that replay has the report.
 func (h *sessionHost) replayStatus() {
 	if len(h.status.Records()) == 0 {
 		// A report that comes from now on goes out through the pump.
 		return
 	}
-	for range statusReplayTries {
-		// One frame for each part: a part has only complete reports, so a
-		// frame of the pump between two parts does not break one.
-		parts, version := h.status.Replay(chunkSize)
-		for _, part := range parts {
-			h.send(Frame{Type: FrameData, Payload: part})
-		}
-		if h.status.Version() == version {
-			return
-		}
-	}
+	h.link.writeReplay(h.status, h.sendData)
+}
+
+// sendData sends session output to the daemon. It has no error to return: a
+// host with no daemon keeps its session, and the next daemon gets the
+// records and the recent output again.
+func (h *sessionHost) sendData(p []byte) error {
+	h.send(Frame{Type: FrameData, Payload: p})
+	return nil
 }
 
 // readDaemon consumes the driving daemon's frames.

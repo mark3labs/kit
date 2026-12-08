@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 // report builds a sequence from the body of a report, with ESC \ at the end.
@@ -244,14 +245,26 @@ func TestTrackerSummary(t *testing.T) {
 func TestTrackerFullResetRemovesAllRecords(t *testing.T) {
 	tr := feed(t, report("state=done:app=kit"), report("state=working:id=job/1"))
 	tr.Feed([]byte("text\x1b"))
+	if n := tr.Resets(); n != 0 {
+		t.Errorf("%d resets before the end of the sequence, want 0", n)
+	}
 	tr.Feed([]byte("c"))
 	if recs := tr.Records(); len(recs) != 0 {
 		t.Errorf("records after RIS: %+v", recs)
+	}
+	// A reset counts also when there is no record to remove: a terminal
+	// that gets it after a replay has no records.
+	tr.Feed([]byte("\x1bc"))
+	if n := tr.Resets(); n != 2 {
+		t.Errorf("%d resets, want 2", n)
 	}
 	// A soft reset, and a "c" that follows a different sequence, do nothing.
 	tr = feed(t, report("state=done:app=kit"), "\x1b[!p\x1b(c\x1b[c")
 	if recs := tr.Records(); len(recs) != 1 {
 		t.Errorf("records after DECSTR: %+v", recs)
+	}
+	if n := tr.Resets(); n != 0 {
+		t.Errorf("%d resets after DECSTR, want 0", n)
 	}
 }
 
@@ -463,6 +476,33 @@ func TestTrackerReplayInParts(t *testing.T) {
 				t.Fatalf("part %d has no complete report", i)
 			}
 		}
+	}
+}
+
+// A record goes out in a replay as the Tracker has it. CleanText is for a new
+// report. It changes text that the parser accepts (the replacement character,
+// a space at an end), and the receiver would then have a different record.
+func TestTrackerReplayKeepsTheTextOfARecord(t *testing.T) {
+	odd := " a" + string(utf8.RuneError) + "b "
+	src := feed(t,
+		report("state=working:app=kit:msg="+b64(odd)+":title="+b64("  two  spaces  ")),
+		report("state=done:id=a:msg="+b64(" ")),
+	)
+	if rec := root(t, src); rec.Msg != odd {
+		t.Fatalf("the parser changed the text: %q", rec.Msg)
+	}
+
+	dst := NewTracker()
+	parts, _ := src.Replay(MaxSequenceBytes)
+	for _, part := range parts {
+		dst.Feed(part)
+	}
+	if got, want := dst.Records(), src.Records(); !slices.Equal(got, want) {
+		t.Fatalf("after the replay the receiver has %+v, want %+v", got, want)
+	}
+	// A new report is cleaned as before.
+	if got, want := Encode(Report{State: StateDone, Msg: odd}), Encode(Report{State: StateDone, Msg: "a b"}); got != want {
+		t.Errorf("Encode did not clean the text: %q", got)
 	}
 }
 

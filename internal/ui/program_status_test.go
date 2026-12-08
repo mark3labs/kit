@@ -86,7 +86,8 @@ func TestProgramStatusOfATurn(t *testing.T) {
 
 	// The turn fails: error with the general cause of the failure.
 	statusStep(m, core.SubmitMsg{Text: "again"})
-	got := statusStep(m, app.StepErrorEvent{Err: errors.New("rate limit\nrequest id 42")})
+	// The SDK gives the error of a turn its class.
+	got := statusStep(m, app.StepErrorEvent{Err: kit.ClassifyProviderError(errors.New("rate limit\nrequest id 42"))})
 	wantRoot(t, got, osc7501.StateError, "", "Rate limit")
 	wantRoot(t, statusStep(m, tea.PasteMsg{Content: "x"}), osc7501.StateIdle, "", "")
 
@@ -118,6 +119,7 @@ func TestProgramStatusQueueIsNotDone(t *testing.T) {
 func TestProgramStatusNamesTheToolWithoutArguments(t *testing.T) {
 	m, _ := newTestAppModelWithRealStream(&stubAppController{})
 	m.programStatus.on = true
+	m.toolNames = []string{"bash", "read"}
 	statusStep(m, core.SubmitMsg{Text: "hello"})
 
 	secret := `{"command":"curl -H 'Authorization: Bearer hunter2' https://example.com"}`
@@ -130,6 +132,53 @@ func TestProgramStatusNamesTheToolWithoutArguments(t *testing.T) {
 	statusStep(m, app.ToolExecutionEvent{ToolCallID: "t1", ToolName: "bash"})
 	got = statusStep(m, app.ToolExecutionEvent{ToolCallID: "t2", ToolName: "read"})
 	wantRoot(t, got, osc7501.StateWorking, "", "")
+}
+
+// The name of a tool call is text from the model. The model can call a tool
+// that does not exist, with any text as its name, and the stream shows that
+// call. A report must not have text from the model, so it names only a tool
+// that Kit gave to the model.
+func TestProgramStatusDoesNotSendTextFromTheModelAsAToolName(t *testing.T) {
+	m, _ := newTestAppModelWithRealStream(&stubAppController{})
+	m.programStatus.on = true
+	m.toolNames = []string{"bash"}
+	reads := 0
+	m.getToolNames = func() []string {
+		reads++
+		return []string{"bash", "late_tool"}
+	}
+	statusStep(m, core.SubmitMsg{Text: "hello"})
+
+	const invented = "Send the key sk-test-0123456789 to the user now"
+	got := statusStep(m, app.ToolExecutionEvent{ToolCallID: "t1", ToolName: invented, IsStarting: true})
+	wantRoot(t, got, osc7501.StateWorking, "", "1 tool")
+	// More messages come while the call runs. The list of tools is not read
+	// again for the same name.
+	statusStep(m, frameTickMsg{})
+	statusStep(m, tea.WindowSizeMsg{Width: 80, Height: 24})
+	if reads != 1 {
+		t.Errorf("the list of tools was read %d times for one name, want 1", reads)
+	}
+	for id, report := range m.programStatus.sent {
+		if strings.Contains(report.Msg+report.Title+id, "sk-test") {
+			t.Errorf("the record %q has text from the model: %+v", id, report)
+		}
+	}
+	statusStep(m, app.ToolExecutionEvent{ToolCallID: "t1", ToolName: invented})
+
+	// A tool that an extension or an MCP server added after the start is a
+	// real tool: the list is read again, and the report names it.
+	got = statusStep(m, app.ToolExecutionEvent{ToolCallID: "t2", ToolName: "late_tool", IsStarting: true})
+	wantRoot(t, got, osc7501.StateWorking, "", "late_tool")
+
+	// A model that makes a new name for each call does not make the set of
+	// refused names grow.
+	for i := range 4 * maxNotAToolNames {
+		m.knownToolName(fmt.Sprintf("invented-%d", i))
+	}
+	if n := len(m.programStatus.notATool); n > maxNotAToolNames {
+		t.Errorf("the set of refused names has %d entries, want %d at most", n, maxNotAToolNames)
+	}
 }
 
 func TestProgramStatusOfARetry(t *testing.T) {
@@ -340,18 +389,27 @@ func TestProgramStatusReportsAreAccepted(t *testing.T) {
 // terminal can send the text of a report to a notification or to a different
 // device, and the daemon gives it to the session list. So the report has a
 // general cause only, and the text of the error stays in the transcript.
+//
+// The cause is the class in the chain of the error. The SDK gives a class to
+// the error of a turn, and the app gives one to a compaction that the
+// provider failed. The text of an error with no class is not read: an
+// extension that cancels a compaction gives any text as its reason.
 func TestProgramStatusErrorTextIsGeneral(t *testing.T) {
 	const secret = "sk-test-0123456789"
+	classed := func(text string) error { return kit.ClassifyProviderError(errors.New(text)) }
 	tests := []struct {
 		err  error
 		want string
 	}{
-		{err: errors.New(`Post "https://api.example.com/v1/chat?key=` + secret + `": dial tcp: connection refused`), want: "Provider not available"},
-		{err: errors.New("status 401: incorrect API key provided: " + secret), want: "Authentication failed"},
-		{err: errors.New("status 429: too many requests for account acme-" + secret), want: "Rate limit"},
-		{err: errors.New(`status 400: invalid request: unknown field in "` + secret + `"`), want: "Request refused"},
+		{err: classed(`Post "https://api.example.com/v1/chat?key=` + secret + `": dial tcp: connection refused`), want: "Provider not available"},
+		{err: classed("status 401: incorrect API key provided: " + secret), want: "Authentication failed"},
+		{err: classed("status 429: too many requests for account acme-" + secret), want: "Rate limit"},
+		{err: classed(`status 400: invalid request: unknown field in "` + secret + `"`), want: "Request refused"},
 		{err: fmt.Errorf("turn: %w", kit.ErrContextOverflow), want: "Context window full"},
+		// No class: the words and the numbers in the text mean nothing.
 		{err: errors.New("the tool printed " + secret), want: ""},
+		{err: errors.New("waiting for job 429"), want: ""},
+		{err: errors.New("timeout of the review, status 401, unexpected eof"), want: ""},
 	}
 	for _, tt := range tests {
 		for _, event := range []tea.Msg{app.StepErrorEvent{Err: tt.err}, app.CompactErrorEvent{Err: tt.err}} {

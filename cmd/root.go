@@ -564,6 +564,10 @@ func init() {
 	// `program-status` has no flag either: it is a standing preference for
 	// a terminal that does not ignore OSC 7501 as it must.
 	viper.SetDefault(programStatusKey, true)
+	// The variable is bound here, and not only by the configuration:
+	// `kit remote` does not load the configuration (see InitConfig), and
+	// its client must keep the sequences from the terminal all the same.
+	_ = viper.BindEnv(programStatusKey, programStatusEnv)
 
 	// Defaults are already set in flag definitions, no need to duplicate in viper
 
@@ -1542,6 +1546,9 @@ func runInteractiveModeBubbleTea(_ context.Context, deps runModeDeps) error {
 // reports (OSC 7501) of the interactive UI on and off. The default is on: a
 // terminal that does not know the sequence ignores it.
 const programStatusKey = "program-status"
+
+// programStatusEnv is the environment variable for programStatusKey.
+const programStatusEnv = "KIT_PROGRAM_STATUS"
 
 // programStatusOff reports whether the user turned the program status
 // reports off. The attach client reads it too: the client is what writes to

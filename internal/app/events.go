@@ -222,7 +222,10 @@ type CompactCompleteEvent struct {
 
 // CompactErrorEvent is sent when a /compact operation fails.
 type CompactErrorEvent struct {
-	// Err is the error that caused compaction to fail.
+	// Err is the error that caused compaction to fail. When the provider
+	// or the network made the failure, its chain has the class of the
+	// failure (kit.ErrRateLimit and the others), as the error of a turn has
+	// it. See compactError.
 	Err error
 }
 

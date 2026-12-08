@@ -36,9 +36,10 @@ type Tracker struct {
 	scan    scanner
 	records map[string]*trackedRecord
 	// clock gives each change of a record its age. version counts the
-	// changes of the set.
+	// changes of the set. resets counts the full resets in the stream.
 	clock   uint64
 	version uint64
+	resets  uint64
 }
 
 type trackedRecord struct {
@@ -161,6 +162,15 @@ func (t *Tracker) Version() uint64 {
 	return t.version
 }
 
+// Resets returns the number of full resets (RIS) in the stream so far. A
+// full reset is not a report: Filter keeps it, and a terminal that gets it
+// has no records afterwards.
+func (t *Tracker) Resets() uint64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.resets
+}
+
 // Replay returns the sequences that give a terminal exactly this record set:
 // one report that removes all records, then one report for each record. It
 // also returns the version of the set that it describes.
@@ -174,17 +184,27 @@ func (t *Tracker) Version() uint64 {
 // parts, so other output can go between the parts. A partBytes below
 // MaxSequenceBytes is read as MaxSequenceBytes.
 //
-// To send a replay to a terminal that also gets the live output, send it, and
-// then compare the version with Version. Send a new replay if the two are
-// different: a live report went out at the same time, and the replay that
-// came after it put an old record back.
+// A terminal that also gets the live output must get each report one time,
+// and in the order in which this Tracker got it. A replay that is older than
+// a report before it puts an old record back. A report that the replay has
+// already, and that comes after it, is applied a second time, and with a full
+// set that removes a record. To prevent the two faults, write the replay and
+// the output with one lock for the link, take the replay with the lock held,
+// and send output that the replay has already without its reports: compare
+// the version from Replay with Version after the read of that output, and
+// use the two results of FilterRelay. Output without its reports can still
+// have a full reset, which removes the records that the replay gave: see
+// Resets, and send a new replay after such output.
 func (t *Tracker) Replay(partBytes int) ([][]byte, uint64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	partBytes = max(partBytes, MaxSequenceBytes)
 	parts := [][]byte{[]byte(ClearAll)}
 	for _, rec := range t.oldestFirstLocked() {
-		seq := encode(rec.Report, rec.Progress)
+		// The text of a record is not cleaned again: CleanText can change
+		// text that the parser accepted, and the receiver must get the
+		// record that this Tracker has.
+		seq := encode(rec.Report, rec.Progress, asReceived)
 		if last := len(parts) - 1; len(parts[last])+len(seq) <= partBytes {
 			parts[last] = append(parts[last], seq...)
 		} else {
@@ -253,6 +273,7 @@ func (t *Tracker) apply(rec Record) {
 
 // reset removes all records, for a full reset of the terminal.
 func (t *Tracker) reset() {
+	t.resets++
 	if len(t.records) == 0 {
 		return
 	}
