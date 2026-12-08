@@ -58,6 +58,7 @@ func TestProgramStatusReplayToAClient(t *testing.T) {
 	sess := statusSession(table, 1, statusBlocked, statusChild)
 	var buf lockedBuffer
 	conn := table.conns.addLocal(newFrameSink(&buf))
+	sess.attachClient(conn.id, winSize{})
 
 	table.sendProgramStatus(sess, conn.id)
 
@@ -85,16 +86,27 @@ func TestProgramStatusReplayOfAQuietSession(t *testing.T) {
 	var buf lockedBuffer
 	conn := table.conns.addLocal(newFrameSink(&buf))
 
-	table.sendProgramStatus(statusSession(table, 1), conn.id)
+	quiet := statusSession(table, 1)
+	quiet.attachClient(conn.id, winSize{})
+	table.sendProgramStatus(quiet, conn.id)
 	if payloads := readDataFrames(t, &buf); len(payloads) != 1 || string(payloads[0]) != osc7501.ClearAll {
 		t.Fatalf("replay = %q, want only the clear", payloads)
 	}
 
 	// A session with no record set at all is left alone.
 	buf = lockedBuffer{}
-	table.sendProgramStatus(table.fakeSession(2), conn.id)
+	older := table.fakeSession(2)
+	older.attachClient(conn.id, winSize{})
+	table.sendProgramStatus(older, conn.id)
 	if payloads := readDataFrames(t, &buf); len(payloads) != 0 {
 		t.Fatalf("a session with no record set got %q", payloads)
+	}
+
+	// A client that is not attached to a session gets no replay of it: the
+	// records are not for the screen that the client shows.
+	table.sendProgramStatus(statusSession(table, 3, statusBlocked), conn.id)
+	if payloads := readDataFrames(t, &buf); len(payloads) != 0 {
+		t.Fatalf("a client that is not attached got %q", payloads)
 	}
 }
 
@@ -111,6 +123,7 @@ func TestProgramStatusReplayOfALargeSet(t *testing.T) {
 	}
 	var buf lockedBuffer
 	conn := table.conns.addLocal(newFrameSink(&buf))
+	sess.attachClient(conn.id, winSize{})
 
 	table.sendProgramStatus(sess, conn.id)
 
@@ -294,7 +307,7 @@ func (ws *watchedSession) awaitRecord(t *testing.T, id string, state osc7501.Sta
 // gets the link. The link is free again when fn fails the test, so the
 // reader of the session can stop.
 func (ws *watchedSession) whileLinkHeld(fn func(link *statusLink)) {
-	link := ws.sess.statusLink(ws.wire)
+	link := ws.sess.attachment(ws.wire)
 	link.mu.Lock()
 	defer link.mu.Unlock()
 	fn(link)
@@ -364,7 +377,7 @@ func TestProgramStatusReportDuringAReplayComesAfterIt(t *testing.T) {
 	replay := string(bytes.Join(parts, nil))
 	done := osc7501.Encode(osc7501.Report{State: osc7501.StateDone, ID: last})
 
-	link := ws.sess.statusLink(ws.wire)
+	link := ws.sess.attachment(ws.wire)
 	sent := 0
 	link.writeReplay(ws.sess.status, func(part []byte) error {
 		err := ws.table.writeAttached(ws.wire, link, part)
@@ -470,7 +483,7 @@ func TestProgramStatusFullResetAfterAReplayGivesTheRecordsAgain(t *testing.T) {
 func TestSessionOutputForAnAttachmentThatIsOverIsNotWritten(t *testing.T) {
 	ws := newWatchedSession(t, statusWorking)
 	blocked := osc7501.Encode(statusBlocked)
-	old := ws.sess.statusLink(ws.wire)
+	old := ws.sess.attachment(ws.wire)
 	conn := ws.table.conns.get(ws.wire)
 
 	func() {
@@ -513,7 +526,7 @@ func TestSessionThatEndsEndsItsAttachments(t *testing.T) {
 	ws.table.mu.Lock()
 	ws.table.wireMap[ws.wire] = ws.sess.id
 	ws.table.mu.Unlock()
-	link := ws.sess.statusLink(ws.wire)
+	link := ws.sess.attachment(ws.wire)
 
 	// The fixture has a table that closes, which keeps its sessions. This
 	// table runs, so the session can end.
@@ -536,6 +549,29 @@ func TestSessionThatEndsEndsItsAttachments(t *testing.T) {
 	})
 	if after := size(); after != before {
 		t.Fatalf("the client got %d bytes after the session ended", after-before)
+	}
+
+	// The child of a session that ends can write some more, and the reader
+	// reads it. The session has no clients now, so this output goes to no
+	// one. The reader is done with the first output when it reads the
+	// second one.
+	if targets, clients := ws.sess.outputTargets(), ws.sess.clientIDs(); len(targets) != 0 || len(clients) != 0 {
+		t.Fatalf("the session that ended has %d attachments and %d clients, want none", len(targets), len(clients))
+	}
+	ws.write(t, "more output")
+	ws.write(t, "the last output")
+	if after := size(); after != before {
+		t.Fatalf("the client got %d bytes of output that came after the session ended", after-before)
+	}
+	// A redraw request of the client that was on its way gets no records.
+	ws.table.sendProgramStatus(ws.sess, ws.wire)
+	if after := size(); after != before {
+		t.Fatalf("the client got %d bytes of a replay after the session ended", after-before)
+	}
+	// A new size of the client that was on its way does not put the client
+	// back into the session.
+	if got := ws.sess.resizeClient(ws.wire, winSize{100, 30}); got != (winSize{}) || len(ws.sess.clientIDs()) != 0 {
+		t.Fatalf("the session that ended has the size %v and %d clients after a resize, want none", got, len(ws.sess.clientIDs()))
 	}
 }
 

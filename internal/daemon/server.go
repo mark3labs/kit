@@ -314,7 +314,12 @@ func (t *sessionTable) sendProgramStatus(s *remoteSession, wire uint32) {
 	if s.status == nil {
 		return
 	}
-	link := s.statusLink(wire)
+	// A client that is not attached gets no replay. The session can end,
+	// or the client can leave it, after the caller found the session.
+	link := s.attachment(wire)
+	if link == nil {
+		return
+	}
 	link.writeReplay(s.status, func(part []byte) error {
 		return t.writeAttached(wire, link, part)
 	})
@@ -387,13 +392,16 @@ func (s *remoteSession) endLinkLocked(wire uint32) {
 	}
 }
 
-// endLinks ends the attachment of each client, for a session that ends.
-func (s *remoteSession) endLinks() {
+// endAttachments ends the attachment of each client, for a session that
+// ends. The session has no clients afterwards: its reader can read more
+// output before the child stops, and that output goes to no one.
+func (s *remoteSession) endAttachments() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for wire := range s.links {
 		s.endLinkLocked(wire)
 	}
+	clear(s.clients)
 }
 
 // newLinkLocked gives a client the link of a new attachment.
@@ -407,10 +415,16 @@ func (s *remoteSession) newLinkLocked(wire uint32) *statusLink {
 }
 
 // resizeClient records a client's size and returns the new minimum.
+//
+// The size of a client that is not attached is not recorded. The session
+// can end, or the client can leave it, after the caller found the session,
+// and the size would then put the client back into the session.
 func (s *remoteSession) resizeClient(wire uint32, ws winSize) winSize {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.clients[wire] = ws
+	if _, attached := s.links[wire]; attached {
+		s.clients[wire] = ws
+	}
 	return minSizeLocked(s.clients)
 }
 
@@ -433,22 +447,13 @@ func (s *remoteSession) clientIDs() []uint32 {
 	return ids
 }
 
-// statusLink returns the link of one client: the lock and the state that
-// keep the output and the status replays to that client in order.
-//
-// A client that is attached has the link of its attachment. A wire that is
-// not attached gets a link of its own for one use: nothing else writes
-// session output to it.
-func (s *remoteSession) statusLink(wire uint32) *statusLink {
+// attachment returns the link of one client: the lock and the state that
+// keep the output and the status replays to that client in order. It is the
+// link that attachClient made, or nil for a client that is not attached.
+func (s *remoteSession) attachment(wire uint32) *statusLink {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, attached := s.clients[wire]; !attached {
-		return &statusLink{}
-	}
-	if link, ok := s.links[wire]; ok {
-		return link
-	}
-	return s.newLinkLocked(wire)
+	return s.links[wire]
 }
 
 // outputTarget is one client that gets the output of a session, with the
@@ -458,19 +463,19 @@ type outputTarget struct {
 	link *statusLink
 }
 
-// outputTargets returns the clients that are attached now, each with the
-// link of its attachment. The reader of the session writes one read of
-// output to each of them. A client can detach, or attach again, before its
-// turn comes: its link then says that the output is not for it.
+// outputTargets returns the attachments that the session has now. The
+// reader of the session writes one read of output to each of them. A client
+// can detach, or attach again, before its turn comes: its link then says
+// that the output is not for it.
+//
+// The list comes from the attachments and not from the clients. A link is
+// made only by attachClient, so a link that ended is never replaced by a new
+// one here.
 func (s *remoteSession) outputTargets() []outputTarget {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	targets := make([]outputTarget, 0, len(s.clients))
-	for wire := range s.clients {
-		link, ok := s.links[wire]
-		if !ok {
-			link = s.newLinkLocked(wire)
-		}
+	targets := make([]outputTarget, 0, len(s.links))
+	for wire, link := range s.links {
 		targets = append(targets, outputTarget{wire: wire, link: link})
 	}
 	return targets
@@ -1313,7 +1318,7 @@ func (t *sessionTable) retireSession(id uint64) {
 		// bindings, the detach of a client that goes to a different session
 		// finds nothing to end, and output of this session that its reader
 		// has not written yet would get to that client later.
-		s.endLinks()
+		s.endAttachments()
 	}
 	for _, wire := range wires {
 		delete(t.wireMap, wire)
