@@ -210,12 +210,12 @@ func ToMarkdown(content string, width int) string {
 		// herald draws tables at their natural width. Wrapping a table that
 		// is too wide cuts its lines into broken fragments, so render such
 		// tables again with columns that fit.
-		if lipgloss.Width(rendered) > width {
+		if FastBlockWidth(rendered) > width {
 			if fitted, ok := fitMarkdownTables(ty, []byte(content), width); ok {
 				rendered = fitted
 			}
+			rendered = lipgloss.Wrap(rendered, width, "")
 		}
-		rendered = lipgloss.Wrap(rendered, width, "")
 	}
 	return rendered
 }

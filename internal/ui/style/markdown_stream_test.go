@@ -93,3 +93,76 @@ func TestStableMarkdownBoundary(t *testing.T) {
 		})
 	}
 }
+
+func TestStreamingMarkdown_OpenFenceIncremental(t *testing.T) {
+	var doc strings.Builder
+	doc.WriteString("Intro paragraph.\n\n```go\npackage main\n\n")
+	for i := range 25 {
+		doc.WriteString("func fn")
+		doc.WriteByte(byte('A' + i%26))
+		doc.WriteString("() { return }\n")
+	}
+	openDoc := doc.String() + "func partial"
+
+	var sm StreamingMarkdown
+	for cut := 20; cut <= len(openDoc); cut += 37 {
+		_ = sm.Render(openDoc[:cut], 80)
+	}
+	out := sm.Render(openDoc, 80)
+
+	plain := StripForContext(out)
+	if !strings.Contains(plain, "Intro paragraph.") {
+		t.Fatalf("missing intro paragraph in output: %q", plain)
+	}
+	if !strings.Contains(plain, "func partial") {
+		t.Fatalf("missing partial trailing line in output: %q", plain)
+	}
+	if !strings.Contains(plain, "28") {
+		t.Fatalf("expected line number 28 in open fence output")
+	}
+	if sm.fence == nil {
+		t.Fatalf("expected open-fence incremental cache to be active")
+	}
+
+	// Closing the fence must transition cleanly back to full ToMarkdown.
+	closedDoc := openDoc + "() {}\n```\n\nDone.\n"
+	got := sm.Render(closedDoc, 80)
+	want := ToMarkdown(closedDoc, 80)
+	if got != want {
+		t.Fatalf("after fence close mismatch:\n got: %q\nwant: %q", got, want)
+	}
+}
+
+func BenchmarkStreamingMarkdownCodeBlock(b *testing.B) {
+	var doc strings.Builder
+	doc.WriteString("Here is a Go implementation:\n\n```go\npackage main\n\nimport \"fmt\"\n\n")
+	for i := range 200 {
+		doc.WriteString("func computeValue")
+		doc.WriteByte(byte('A' + i%26))
+		doc.WriteString("(x int) int {\n\t// comment line for syntax highlighting\n\treturn x*2 + 42\n}\n")
+	}
+	full := doc.String()
+	// Simulate 40 streaming flushes over the open code fence.
+	steps := 40
+	stepSize := len(full) / steps
+
+	b.ReportAllocs()
+	for b.Loop() {
+		var sm StreamingMarkdown
+		for s := 1; s <= steps; s++ {
+			end := s * stepSize
+			if s == steps {
+				end = len(full)
+			}
+			_ = sm.Render(full[:end], 80)
+		}
+	}
+}
+
+func BenchmarkToMarkdownLongProse(b *testing.B) {
+	doc := strings.Repeat("# Heading\n\nThis is a normal paragraph with **bold**, *italic*, and `inline code` that wraps across multiple terminal columns when rendered.\n\n", 20)
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = ToMarkdown(doc, 80)
+	}
+}

@@ -1,7 +1,10 @@
 package style
 
 import (
+	"fmt"
 	"strings"
+
+	"charm.land/lipgloss/v2"
 )
 
 // StreamingMarkdown renders a markdown document that only ever grows at the
@@ -21,11 +24,26 @@ import (
 // callers should do one full ToMarkdown when the document is complete.
 //
 // The zero value is ready to use. Not safe for concurrent use.
+type openFenceCache struct {
+	lang     string
+	char     byte
+	fenceLen int
+	source   string          // completed lines of the open fence (ends with '\n')
+	hl       []string        // highlighted raw lines for source
+	rendered strings.Builder // formatted + wrapped output for hl at numWidth
+	numWidth int             // digit width used to format rendered
+}
+
 type StreamingMarkdown struct {
 	// prefix is the source text rendered into rendered; it always ends at
 	// a stable boundary. Empty when nothing is cached.
 	prefix   string
 	rendered string
+
+	// fence caches incremental highlighting/wrapping while the uncached tail
+	// is a single unclosed fenced code block. Stored behind a pointer so
+	// StreamingMarkdown remains comparable with == (StreamingMarkdown{}).
+	fence *openFenceCache
 
 	width    int
 	themeGen uint64
@@ -51,13 +69,21 @@ func (s *StreamingMarkdown) Render(content string, width int) string {
 			s.rendered += "\n\n" + segment
 		}
 		s.prefix = content[:cut]
+		s.resetFenceCache()
 	}
 
 	tail := content[len(s.prefix):]
 	if strings.TrimSpace(tail) == "" {
 		return s.rendered
 	}
-	tailRendered := ToMarkdown(tail, width)
+
+	var tailRendered string
+	if out, ok := s.renderOpenFenceTail(tail, width); ok {
+		tailRendered = out
+	} else {
+		s.resetFenceCache()
+		tailRendered = ToMarkdown(tail, width)
+	}
 	switch {
 	case s.rendered == "":
 		return tailRendered
@@ -66,6 +92,176 @@ func (s *StreamingMarkdown) Render(content string, width int) string {
 	default:
 		return s.rendered + "\n\n" + tailRendered
 	}
+}
+
+func (s *StreamingMarkdown) resetFenceCache() {
+	s.fence = nil
+}
+
+// renderOpenFenceTail incrementally renders tail when tail is a single
+// unclosed fenced code block with at least 8 completed lines (enough that
+// re-highlighting the full block every flush is expensive). It returns
+// ("", false) for short blocks, closed fences, or any non-fence tail so
+// those continue to go through ToMarkdown verbatim.
+func (s *StreamingMarkdown) renderOpenFenceTail(tail string, width int) (string, bool) {
+	before, after, ok := strings.Cut(tail, "\n")
+	if !ok {
+		return "", false
+	}
+	firstLine := strings.TrimRight(before, "\r")
+	fc, fl := fenceOpen(firstLine)
+	if fc == 0 {
+		return "", false
+	}
+
+	// Extract info string (language name = first whitespace-delimited token).
+	trimmed := strings.TrimLeft(firstLine, " ")
+	info := strings.TrimSpace(trimmed[fl:])
+	lang := info
+	if sp := strings.IndexAny(info, " \t"); sp >= 0 {
+		lang = info[:sp]
+	}
+
+	body := after
+	// Bail out if the fence has closed anywhere in body, or if the block is
+	// short enough that full ToMarkdown is already cheap and exact.
+	lastNL := strings.LastIndexByte(body, '\n')
+	if lastNL < 0 {
+		return "", false
+	}
+	completed := body[:lastNL+1]
+	if strings.Count(completed, "\n") < 8 {
+		return "", false
+	}
+	// Check that no line in body closes the fence (including an un-terminated
+	// final line that could already be a closing fence).
+	if containsFenceClose(body, fc, fl) {
+		return "", false
+	}
+
+	// Only activate for languages with a known lexer; unlabelled blocks are
+	// already fast in herald-md without Chroma.
+	if lang == "" {
+		return "", false
+	}
+
+	// Reuse previously highlighted lines if completed extends s.fence.source.
+	if s.fence == nil || s.fence.lang != lang || s.fence.char != fc || s.fence.fenceLen != fl || !strings.HasPrefix(completed, s.fence.source) {
+		s.fence = &openFenceCache{
+			lang:     lang,
+			char:     fc,
+			fenceLen: fl,
+		}
+	}
+	f := s.fence
+
+	// Highlight only the newly completed lines.
+	oldCount := len(f.hl)
+	if len(completed) > len(f.source) {
+		delta := completed[len(f.source):]
+		hlDelta := HighlightLang(delta, lang)
+		deltaLines := strings.Split(hlDelta, "\n")
+		// Preserve exact line count for trailing blank lines in delta.
+		wantNew := strings.Count(delta, "\n")
+		for len(deltaLines) < wantNew {
+			deltaLines = append(deltaLines, "")
+		}
+		if len(deltaLines) > wantNew {
+			deltaLines = deltaLines[:wantNew]
+		}
+		f.hl = append(f.hl, deltaLines...)
+		f.source = completed
+	}
+
+	// Highlight the partial trailing line (if any).
+	partial := body[lastNL+1:]
+	var partialLine string
+	hasPartial := partial != ""
+	if hasPartial {
+		partialLine = HighlightLang(partial, lang)
+	}
+
+	// Assemble with herald-style line numbers matching GetMarkdownTypography's
+	// WithCodeLineNumbers(true). Format and wrap completed lines incrementally
+	// in f.rendered; rebuild only when the line-number digit width grows
+	// (e.g. 9 -> 10, 99 -> 100).
+	totalLines := len(f.hl)
+	if hasPartial {
+		totalLines++
+	}
+	numWidth := digitWidth(totalLines)
+	mutedOpen, mutedClose := mutedColorWrapSeqs()
+
+	formatRow := func(lineNo int, text string) string {
+		row := fmt.Sprintf("%s%*d %s %s", mutedOpen, numWidth, lineNo, mutedClose, text)
+		if width > 0 && FastLineWidth(row) > width {
+			return lipgloss.Wrap(row, width, "")
+		}
+		return row
+	}
+
+	if f.numWidth != numWidth {
+		f.rendered.Reset()
+		f.numWidth = numWidth
+		oldCount = 0
+	}
+	for i := oldCount; i < len(f.hl); i++ {
+		if f.rendered.Len() > 0 {
+			f.rendered.WriteByte('\n')
+		}
+		f.rendered.WriteString(formatRow(i+1, f.hl[i]))
+	}
+
+	if !hasPartial {
+		return f.rendered.String(), true
+	}
+	if f.rendered.Len() == 0 {
+		return formatRow(totalLines, partialLine), true
+	}
+	return f.rendered.String() + "\n" + formatRow(totalLines, partialLine), true
+}
+
+func digitWidth(n int) int {
+	w := 1
+	for n >= 10 {
+		n /= 10
+		w++
+	}
+	return w
+}
+
+func mutedColorWrapSeqs() (string, string) {
+	c := GetTheme().Markdown.Muted
+	if c == nil {
+		return "", ""
+	}
+	if _, noColor := c.(lipgloss.NoColor); noColor {
+		return "", ""
+	}
+	probe := lipgloss.NewStyle().Foreground(c).Render("\x00")
+	before, after, ok := strings.Cut(probe, "\x00")
+	if !ok {
+		return "", ""
+	}
+	return before, after
+}
+
+func containsFenceClose(body string, c byte, n int) bool {
+	rest := body
+	for len(rest) > 0 {
+		var line string
+		if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+			line = strings.TrimRight(rest[:nl], "\r")
+			rest = rest[nl+1:]
+		} else {
+			line = strings.TrimRight(rest, "\r")
+			rest = ""
+		}
+		if isFenceClose(line, c, n) {
+			return true
+		}
+	}
+	return false
 }
 
 // Reset drops the cached prefix.

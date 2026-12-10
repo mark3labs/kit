@@ -112,7 +112,7 @@ func (s section) Measure(avail bloom.Size) bloom.Size {
 	}
 	w := avail.W
 	if w >= layoutUnbounded {
-		w = lipgloss.Width(string(s))
+		w = style.FastBlockWidth(string(s))
 	}
 	return bloom.Size{W: w, H: sectionRows(string(s))}
 }

@@ -3,10 +3,8 @@ package ui
 import (
 	"image/color"
 	"strings"
-	"unicode/utf8"
 
 	"charm.land/lipgloss/v2"
-	"github.com/charmbracelet/x/ansi"
 
 	"github.com/mark3labs/kit/internal/ui/style"
 )
@@ -142,11 +140,10 @@ func renderContentBlock(content string, containerWidth int, options ...rendering
 		fgColor = *renderer.foreground
 	}
 
-	// Fast path: when content is left-aligned without a background color and
-	// every line already fits inside the content column, assemble the block
-	// directly without paying lipgloss's per-cell ANSI parse, wrap, and
-	// grapheme-width passes.
-	if renderer.background == nil && borderAlign != lipgloss.Right {
+	// Fast path: when content is left-aligned and every line already fits
+	// inside the content column, assemble the block directly without paying
+	// lipgloss's per-cell ANSI parse, wrap, and grapheme-width passes.
+	if borderAlign != lipgloss.Right {
 		if fast, ok := renderContentBlockFast(content, renderer, hasBorder, borderColor, fgColor); ok {
 			return fast
 		}
@@ -258,19 +255,21 @@ func renderContentBlockFast(
 		}
 	}
 
-	// Build left prefix (optional styled gutter + left padding) and fg SGR
-	// prefix/suffix for unstyled lines.
-	var leftPrefix string
+	// Build left prefix (optional styled gutter + left padding), optional
+	// background sequences, and fg SGR prefix/suffix.
+	var bgOpen, bgClose string
+	if r.background != nil {
+		bgOpen, bgClose = bgWrapSeqs(*r.background)
+	}
+
+	var borderGlyph string
 	if hasBorder {
-		glyph := style.GutterGlyph
+		borderGlyph = style.GutterGlyph
 		if borderColor != nil {
 			if _, noColor := borderColor.(lipgloss.NoColor); !noColor {
-				glyph = lipgloss.NewStyle().Foreground(borderColor).Render(glyph)
+				borderGlyph = lipgloss.NewStyle().Foreground(borderColor).Render(borderGlyph)
 			}
 		}
-		leftPrefix = glyph + strings.Repeat(" ", r.paddingLeft)
-	} else if r.paddingLeft > 0 {
-		leftPrefix = strings.Repeat(" ", r.paddingLeft)
 	}
 
 	fgOpen, fgClose := fgWrapSeqs(fgColor)
@@ -278,7 +277,7 @@ func renderContentBlockFast(
 
 	// Pre-allocate: original bytes + per-line prefix/padding/escapes + vertical chrome.
 	var b strings.Builder
-	b.Grow(len(content) + nLines*(len(leftPrefix)+len(fgOpen)+len(fgClose)+r.paddingRight+8) + r.marginTop + r.marginBottom + r.paddingTop + r.paddingBottom)
+	b.Grow(len(content) + nLines*(len(borderGlyph)+r.paddingLeft+len(bgOpen)*2+len(bgClose)+len(fgOpen)+len(fgClose)+r.paddingRight+8) + r.marginTop + r.marginBottom + r.paddingTop + r.paddingBottom)
 
 	for range r.marginTop {
 		b.WriteByte('\n')
@@ -286,17 +285,15 @@ func renderContentBlockFast(
 
 	writeBlankRow := func() {
 		if hasBorder {
-			if borderColor != nil {
-				if _, noColor := borderColor.(lipgloss.NoColor); !noColor {
-					b.WriteString(leftPrefix[:len(leftPrefix)-r.paddingLeft])
-				} else {
-					b.WriteString(style.GutterGlyph)
-				}
-			} else {
-				b.WriteString(style.GutterGlyph)
-			}
+			b.WriteString(borderGlyph)
+		}
+		if bgOpen != "" {
+			b.WriteString(bgOpen)
 		}
 		writeSpaces(&b, totalInner)
+		if bgClose != "" {
+			b.WriteString(bgClose)
+		}
 	}
 
 	for range r.paddingTop {
@@ -318,7 +315,15 @@ func renderContentBlockFast(
 			rest = ""
 		}
 
-		b.WriteString(leftPrefix)
+		if hasBorder {
+			b.WriteString(borderGlyph)
+		}
+		if bgOpen != "" {
+			b.WriteString(bgOpen)
+		}
+		if r.paddingLeft > 0 {
+			writeSpaces(&b, r.paddingLeft)
+		}
 		if line != "" {
 			if fgOpen != "" {
 				b.WriteString(fgOpen)
@@ -329,7 +334,13 @@ func renderContentBlockFast(
 			}
 		}
 		if pad := contentBudget - widths[i] + r.paddingRight; pad > 0 {
+			if bgOpen != "" {
+				b.WriteString(bgOpen)
+			}
 			writeSpaces(&b, pad)
+		}
+		if bgClose != "" {
+			b.WriteString(bgClose)
 		}
 	}
 
@@ -344,62 +355,10 @@ func renderContentBlockFast(
 	return b.String(), true
 }
 
-// fastLineWidth computes the display width of a single line in a single byte
-// scan. It handles printable ASCII, common 1-column UTF-8 block/box-drawing
-// characters (U+2500..U+259F), and CSI SGR escape sequences without invoking
-// the full UAX #29 grapheme iterator. Returns (0, false) if the line contains
-// tabs, control characters, non-CSI escapes, or complex Unicode that needs the
-// full ansi.StringWidth/lipgloss path.
+// fastLineWidth delegates to style.FastLineWidthStrict so all UI width fast
+// paths share one implementation.
 func fastLineWidth(line string) (int, bool) {
-	w := 0
-	for i := 0; i < len(line); {
-		c := line[i]
-		if c >= 0x20 && c < 0x7f {
-			w++
-			i++
-			continue
-		}
-		if c == 0x1b {
-			// Only accept complete CSI sequences (\x1b[ params final).
-			if i+1 >= len(line) || line[i+1] != '[' {
-				return 0, false
-			}
-			j := i + 2
-			for j < len(line) && line[j] >= 0x30 && line[j] <= 0x3f {
-				j++
-			}
-			for j < len(line) && line[j] >= 0x20 && line[j] <= 0x2f {
-				j++
-			}
-			if j >= len(line) || line[j] < 0x40 || line[j] > 0x7e {
-				return 0, false
-			}
-			i = j + 1
-			continue
-		}
-		if c < 0x20 || c == 0x7f {
-			// Tabs, CR, or other control characters: defer to lipgloss.
-			return 0, false
-		}
-		// Non-ASCII UTF-8: fast-path Box Drawing (U+2500..U+257F) and Block
-		// Elements (U+2580..U+259F), which are all 3-byte UTF-8 and 1 column
-		// wide (this covers half-block framebuffers and TUI chrome).
-		if c == 0xe2 && i+2 < len(line) && line[i+1] >= 0x94 && line[i+1] <= 0x96 {
-			// U+2500 = E2 94 80, U+259F = E2 96 9F
-			if line[i+1] < 0x96 || line[i+2] <= 0x9f {
-				w++
-				i += 3
-				continue
-			}
-		}
-		// For any other UTF-8 (emoji, CJK, combining marks, etc.), fall back
-		// to ansi.StringWidth on the remainder of the line.
-		if !utf8.ValidString(line[i:]) {
-			return 0, false
-		}
-		return w + ansi.StringWidth(line[i:]), true
-	}
-	return w, true
+	return style.FastLineWidthStrict(line)
 }
 
 // fgWrapSeqs returns the SGR open and close sequences for fgColor, or ("", "")

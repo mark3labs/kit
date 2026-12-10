@@ -4,6 +4,7 @@ import (
 	"image/color"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/colorprofile"
 	"github.com/charmbracelet/x/ansi"
@@ -862,4 +863,89 @@ func FirstLines(s string, count int) string {
 		end++
 	}
 	return s
+}
+
+// FastLineWidth computes the display width of a single line (no newlines) in a
+// single byte scan, handling printable ASCII, CSI escape sequences, and
+// U+2500..U+259F box/block characters without invoking the UAX #29 grapheme
+// iterator. Falls back to ansi.StringWidth for other UTF-8 or non-CSI escapes.
+func FastLineWidth(line string) int {
+	w, ok := FastLineWidthStrict(line)
+	if ok {
+		return w
+	}
+	return ansi.StringWidth(line)
+}
+
+// FastLineWidthStrict computes the display width of a single line in one byte
+// scan. Returns (0, false) if the line contains tabs, control characters,
+// non-CSI escapes, or invalid UTF-8 so callers that need exact lipgloss
+// behaviour can fall back.
+func FastLineWidthStrict(line string) (int, bool) {
+	w := 0
+	for i := 0; i < len(line); {
+		c := line[i]
+		if c >= 0x20 && c < 0x7f {
+			w++
+			i++
+			continue
+		}
+		if c == 0x1b {
+			if i+1 >= len(line) || line[i+1] != '[' {
+				return 0, false
+			}
+			j := i + 2
+			for j < len(line) && line[j] >= 0x30 && line[j] <= 0x3f {
+				j++
+			}
+			for j < len(line) && line[j] >= 0x20 && line[j] <= 0x2f {
+				j++
+			}
+			if j >= len(line) || line[j] < 0x40 || line[j] > 0x7e {
+				return 0, false
+			}
+			i = j + 1
+			continue
+		}
+		if c < 0x20 || c == 0x7f {
+			return 0, false
+		}
+		// Box Drawing (U+2500..U+257F) and Block Elements (U+2580..U+259F)
+		// are 3-byte UTF-8 and 1 column wide.
+		if c == 0xe2 && i+2 < len(line) && line[i+1] >= 0x94 && line[i+1] <= 0x96 {
+			if line[i+1] < 0x96 || line[i+2] <= 0x9f {
+				w++
+				i += 3
+				continue
+			}
+		}
+		if !utf8.ValidString(line[i:]) {
+			return 0, false
+		}
+		return w + ansi.StringWidth(line[i:]), true
+	}
+	return w, true
+}
+
+// FastBlockWidth returns the maximum display width across all lines of s.
+func FastBlockWidth(s string) int {
+	maxW := 0
+	rest := s
+	for {
+		var line string
+		nl := strings.IndexByte(rest, '\n')
+		if nl >= 0 {
+			line = rest[:nl]
+			rest = rest[nl+1:]
+		} else {
+			line = rest
+		}
+		if w := FastLineWidth(line); w > maxW {
+			maxW = w
+		}
+		if nl < 0 {
+			break
+		}
+	}
+	return maxW
 }
