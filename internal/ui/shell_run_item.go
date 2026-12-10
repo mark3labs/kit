@@ -505,9 +505,15 @@ func (s *ShellRunItem) renderOutput(width int) string {
 
 	// Measure the widest line before truncating, or the horizontal scroll would
 	// never have anything to reveal.
+	widths := make([]int, len(lines))
 	widest := 0
-	for _, ln := range lines {
-		if w := xansi.StringWidth(ln); w > widest {
+	for i, ln := range lines {
+		w, ok := fastLineWidth(ln)
+		if !ok {
+			w = xansi.StringWidth(ln)
+		}
+		widths[i] = w
+		if w > widest {
 			widest = w
 		}
 	}
@@ -516,44 +522,94 @@ func (s *ShellRunItem) renderOutput(width int) string {
 	// the correction the final characters are cut by one column every time.
 	s.maxColumn = max(0, widest-inner+1)
 
-	lineStyle := lipgloss.NewStyle().
-		PaddingLeft(1).
-		Background(style.GetTheme().CodeBg).
-		Width(inner)
+	// Precompute the styled gutter prefix, CodeBg wrapper, and right margin once
+	// so every row is assembled directly without paying lipgloss's per-line and
+	// whole-block ANSI parse + grapheme-width passes.
+	gutterPrefix := lipgloss.NewStyle().Foreground(s.borderColor()).Render(style.GutterGlyph) +
+		strings.Repeat(" ", style.ContentOffset-1)
+	rightMargin := strings.Repeat(" ", style.RightMargin)
+	bgOpen, bgClose := bgWrapSeqs(style.GetTheme().CodeBg)
+	padWidth := max(inner-1, 0)
 
 	var body strings.Builder
+	body.Grow((len(lines) + 1) * (len(gutterPrefix) + len(bgOpen) + len(bgClose) + inner + style.RightMargin + 16))
+
+	writeBgRow := func(text string, textW int) {
+		if body.Len() > 0 {
+			body.WriteByte('\n')
+		}
+		body.WriteString(gutterPrefix)
+		if bgOpen != "" {
+			body.WriteString(bgOpen)
+		}
+		body.WriteByte(' ')
+		body.WriteString(text)
+		if pad := padWidth - textW; pad > 0 {
+			// Re-arm the background before trailing padding so a reset inside
+			// text (\x1b[0m) cannot leave the rest of the row unshaded.
+			if bgOpen != "" {
+				body.WriteString(bgOpen)
+			}
+			writeSpaces(&body, pad)
+		}
+		if bgClose != "" {
+			body.WriteString(bgClose)
+		}
+		body.WriteString(rightMargin)
+	}
+
+	writeNotice := func() {
+		notice := s.hiddenNotice(hidden)
+		fitted := xansi.Truncate(notice, max(padWidth, 1), "…")
+		nw, ok := fastLineWidth(fitted)
+		if !ok {
+			nw = xansi.StringWidth(fitted)
+		}
+		writeBgRow(style.GetCachedStyles().VeryMuted.Render(fitted), nw)
+	}
 
 	// While the command runs the hidden lines are above the window, so the
 	// notice goes first. Once it finishes they are below, so it goes last.
 	if truncates && s.pending {
-		body.WriteString(s.noticeLine(lineStyle, s.hiddenNotice(hidden)))
+		writeNotice()
 	}
 
-	for _, ln := range lines {
-		body.WriteString(lineStyle.Render(s.fitLine(ln, inner)))
-		body.WriteString("\n")
+	for i, ln := range lines {
+		w := widths[i]
+		fitted := ln
+		if s.hOffset > 0 || w > inner {
+			fitted = s.fitLine(ln, inner)
+			if fw, ok := fastLineWidth(fitted); ok {
+				w = fw
+			} else {
+				w = xansi.StringWidth(fitted)
+			}
+		}
+		writeBgRow(fitted, w)
 	}
 
 	if truncates && !s.pending {
-		body.WriteString(s.noticeLine(lineStyle, s.hiddenNotice(hidden)))
-		body.WriteString("\n")
+		writeNotice()
 	}
 
-	// The block carries no foreground of its own. The program sets its own, and
-	// a reset inside the output would clear anything wrapped around the whole
-	// block anyway; only the border needs a colour.
-	block := lipgloss.NewStyle().
-		BorderStyle(style.GutterBorder()).
-		BorderLeft(true).
-		BorderLeftForeground(s.borderColor()).
-		PaddingLeft(style.ContentOffset - 1).
-		PaddingRight(style.RightMargin)
-
-	return block.Render(strings.TrimRight(body.String(), "\n"))
+	return body.String()
 }
 
-func (s *ShellRunItem) noticeLine(lineStyle lipgloss.Style, text string) string {
-	return lineStyle.Render(style.GetCachedStyles().VeryMuted.Render(text))
+// bgWrapSeqs returns the SGR open and close sequences for a background color,
+// or ("", "") if bgColor is nil or NoColor.
+func bgWrapSeqs(bgColor color.Color) (string, string) {
+	if bgColor == nil {
+		return "", ""
+	}
+	if _, noColor := bgColor.(lipgloss.NoColor); noColor {
+		return "", ""
+	}
+	probe := lipgloss.NewStyle().Background(bgColor).Render("\x00")
+	before, after, ok := strings.Cut(probe, "\x00")
+	if !ok {
+		return "", ""
+	}
+	return before, after
 }
 
 // hiddenNotice describes what the block is not showing. The word differs with

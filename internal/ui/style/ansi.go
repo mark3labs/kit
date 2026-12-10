@@ -444,23 +444,31 @@ func isSequenceParam(b byte) bool { return b >= 0x30 && b <= 0x3f }
 func isSequenceFinal(b byte) bool { return b >= 0x40 && b <= 0x7e }
 
 // NormalizeOutput prepares raw shell output for drawing in the scrollback. It is
-// the whole pipeline in one call: StripCursorControl, then RemapANSI16, then a
-// downsample to whatever colour depth the terminal can actually show.
+// the whole pipeline in one call: CompleteANSIOnly, StripCursorControl,
+// RemapANSI16, and a downsample to whatever colour depth the terminal can
+// actually show.
 //
 // The order matters. Cursor control has to go first, because a removed
 // `\x1b[K` can unbalance the style state that the remap then rewrites. The
 // downsample has to go last, so it sees the final truecolor values.
 //
-// Calling this once per frame on a growing buffer is affordable: the two passes
-// are a single sequential scan each, and the shell block only ever renders its
-// visible window rather than the whole transcript.
+// All three ANSI steps run in a single byte scan over s, avoiding the cost of
+// three separate decode loops and intermediate string allocations.
 func NormalizeOutput(s string) string {
 	if s == "" {
 		return s
 	}
-	s = CompleteANSIOnly(s)
-	s = StripCursorControl(s)
-	s = RemapANSI16(s, ANSIPalette(GetTheme()))
+	hasEsc := strings.IndexByte(s, 0x1b) >= 0
+	hasCR := strings.IndexByte(s, '\r') >= 0
+	if !hasEsc && !hasCR {
+		return s
+	}
+
+	if hasEsc {
+		s = normalizeANSI(s, ANSIPalette(GetTheme()), hasCR)
+	} else {
+		s = resolveCarriageReturns(s)
+	}
 
 	// Below truecolor the 24-bit codes the remap just wrote are not all
 	// displayable. colorprofile.Writer picks the nearest colour the terminal
@@ -473,6 +481,339 @@ func NormalizeOutput(s string) string {
 		}
 	}
 	return s
+}
+
+// precomputedPalette holds the preformatted ";2;R;G;B" suffixes (or empty for
+// nil slots) for each of the 16 ANSI colours so remapSGR never calls
+// c.RGBA() or strconv.Itoa per escape sequence.
+type precomputedPalette struct {
+	fg [16]string
+	bg [16]string
+}
+
+func buildPrecomputedPalette(palette [16]color.Color) precomputedPalette {
+	var p precomputedPalette
+	var buf [32]byte
+	for i, c := range palette {
+		if c == nil {
+			p.fg[i] = "38"
+			p.bg[i] = "48"
+			continue
+		}
+		r, g, b, _ := c.RGBA()
+		tmp := buf[:0]
+		tmp = append(tmp, "38;2;"...)
+		tmp = strconv.AppendInt(tmp, int64(r>>8), 10)
+		tmp = append(tmp, ';')
+		tmp = strconv.AppendInt(tmp, int64(g>>8), 10)
+		tmp = append(tmp, ';')
+		tmp = strconv.AppendInt(tmp, int64(b>>8), 10)
+		p.fg[i] = string(tmp)
+
+		tmp = buf[:0]
+		tmp = append(tmp, "48;2;"...)
+		tmp = strconv.AppendInt(tmp, int64(r>>8), 10)
+		tmp = append(tmp, ';')
+		tmp = strconv.AppendInt(tmp, int64(g>>8), 10)
+		tmp = append(tmp, ';')
+		tmp = strconv.AppendInt(tmp, int64(b>>8), 10)
+		p.bg[i] = string(tmp)
+	}
+	return p
+}
+
+// normalizeANSI combines CompleteANSIOnly, StripCursorControl, and RemapANSI16
+// into a single linear scan over s. Plain text runs between escape sequences
+// are bulk-copied with strings.IndexByte, and complete CSI sequences are parsed
+// directly without invoking ansi.DecodeSequence per byte. Non-CSI sequences
+// (OSC, DCS, ESC) delegate to ansi.DecodeSequence for full spec fidelity.
+func normalizeANSI(s string, palette [16]color.Color, hasCR bool) string {
+	pp := buildPrecomputedPalette(palette)
+
+	var buf strings.Builder
+	buf.Grow(len(s) + len(s)/4)
+
+	var p *ansi.Parser
+	defer func() {
+		if p != nil {
+			ansi.PutParser(p)
+		}
+	}()
+
+	i := 0
+	n := len(s)
+	for i < n {
+		// Bulk-copy everything up to the next ESC byte.
+		esc := strings.IndexByte(s[i:], 0x1b)
+		if esc < 0 {
+			buf.WriteString(s[i:])
+			break
+		}
+		if esc > 0 {
+			buf.WriteString(s[i : i+esc])
+			i += esc
+		}
+
+		// Trailing bare ESC is an incomplete sequence: drop it.
+		if i+1 >= n {
+			break
+		}
+
+		next := s[i+1]
+		if next == '[' {
+			// CSI sequence: ESC '[' <param 0x30-0x3F>* <interm 0x20-0x2F>* <final 0x40-0x7E>
+			j := i + 2
+			paramStart := j
+			for j < n && s[j] >= 0x30 && s[j] <= 0x3f {
+				j++
+			}
+			paramEnd := j
+			intermStart := j
+			for j < n && s[j] >= 0x20 && s[j] <= 0x2f {
+				j++
+			}
+			if j >= n {
+				// Unterminated CSI at end of buffer: drop it (CompleteANSIOnly).
+				break
+			}
+			final := s[j]
+			if final >= 0x40 && final <= 0x7e {
+				seqEnd := j + 1
+				switch final {
+				case 'm':
+					if intermStart == j {
+						writeRemappedSGR(&buf, s[i:seqEnd], s[paramStart:paramEnd], &pp)
+					} else {
+						buf.WriteString(s[i:seqEnd])
+					}
+				case 'h', 'l',
+					'A', 'B', 'C', 'D',
+					'E', 'F',
+					'G',
+					'H', 'f',
+					'J',
+					'K',
+					'S', 'T',
+					's', 'u':
+					// Cursor/screen/mode control: drop.
+				default:
+					buf.WriteString(s[i:seqEnd])
+				}
+				i = seqEnd
+				continue
+			}
+			// Malformed CSI (e.g. embedded ESC or control byte): fall through
+			// to the spec parser so behaviour matches DecodeSequence.
+		}
+
+		// Fast path for 2-byte ESC save/restore cursor (\x1b7, \x1b8).
+		if next == '7' || next == '8' {
+			i += 2
+			continue
+		}
+
+		// General escape sequence (OSC, DCS, APC, 2-byte ESC, etc.): use the
+		// full ANSI state machine so termination and state transitions match
+		// CompleteANSIOnly + StripCursorControl + RemapANSI16.
+		if p == nil {
+			p = ansi.GetParser()
+		}
+		p.Reset()
+		seq, _, consumed, newState := ansi.DecodeSequence(s[i:], parser.GroundState, p)
+		if consumed == 0 {
+			break
+		}
+		if newState != parser.GroundState {
+			// Unterminated sequence at end of buffer: drop it.
+			break
+		}
+		buf.WriteString(seq)
+		i += consumed
+	}
+
+	result := buf.String()
+	if hasCR && strings.IndexByte(result, '\r') >= 0 {
+		result = resolveCarriageReturns(result)
+	}
+	return result
+}
+
+// writeRemappedSGR writes an SGR sequence to buf, remapping any 16-colour
+// parameter (30-37, 40-47, 90-97, 100-107) using pp. When the sequence
+// contains no 16-colour codes (e.g. `\x1b[0m`, `\x1b[1m`, `\x1b[38;2;...m`),
+// raw is copied verbatim with zero parsing overhead.
+func writeRemappedSGR(buf *strings.Builder, raw, params string, pp *precomputedPalette) {
+	// Fast check: empty params (\x1b[m) or common reset (\x1b[0m) need no remap.
+	if len(params) == 0 || params == "0" || params == "1" || params == "39" || params == "49" {
+		buf.WriteString(raw)
+		return
+	}
+
+	// Parse semicolon-separated decimal params into a small stack buffer.
+	// If any non-digit/non-semicolon (e.g. colon sub-params like 38:2:r:g:b
+	// or private prefix) appears, copy raw verbatim to match RemapANSI16.
+	var vals [16]int
+	nVals := 0
+	needsRemap := false
+
+	cur := 0
+	for k := 0; k <= len(params); k++ {
+		if k == len(params) || params[k] == ';' {
+			if nVals >= len(vals) {
+				// Fall back to raw copy if an extraordinarily long SGR appears.
+				writeRemappedSGRSlow(buf, params, pp)
+				return
+			}
+			vals[nVals] = cur
+			nVals++
+			cur = 0
+			continue
+		}
+		c := params[k]
+		if c < '0' || c > '9' {
+			// Non-standard SGR (private marker or colon sub-params): pass through.
+			buf.WriteString(raw)
+			return
+		}
+		cur = cur*10 + int(c-'0')
+	}
+
+	// Check if any parameter is a remappable 16-colour code (skipping extended
+	// colour payloads 38/48/58).
+	for k := 0; k < nVals; k++ {
+		v := vals[k]
+		if v == 38 || v == 48 || v == 58 {
+			if k+1 < nVals {
+				switch vals[k+1] {
+				case 5:
+					k += 2
+				case 2:
+					k += 4
+				default:
+					k++
+				}
+			}
+			continue
+		}
+		if (v >= 30 && v <= 37) || (v >= 40 && v <= 47) || (v >= 90 && v <= 97) || (v >= 100 && v <= 107) {
+			needsRemap = true
+			break
+		}
+	}
+
+	if !needsRemap {
+		buf.WriteString(raw)
+		return
+	}
+
+	buf.WriteString("\x1b[")
+	var numBuf [16]byte
+	for k := 0; k < nVals; k++ {
+		if k > 0 {
+			buf.WriteByte(';')
+		}
+		v := vals[k]
+		switch {
+		case v == 38 || v == 48 || v == 58:
+			buf.Write(strconv.AppendInt(numBuf[:0], int64(v), 10))
+			if k+1 < nVals {
+				sub := vals[k+1]
+				buf.WriteByte(';')
+				buf.Write(strconv.AppendInt(numBuf[:0], int64(sub), 10))
+				switch sub {
+				case 5:
+					if k+2 < nVals {
+						buf.WriteByte(';')
+						buf.Write(strconv.AppendInt(numBuf[:0], int64(vals[k+2]), 10))
+						k += 2
+					} else {
+						k++
+					}
+				case 2:
+					used := 1
+					for j := 2; j <= 4 && k+j < nVals; j++ {
+						buf.WriteByte(';')
+						buf.Write(strconv.AppendInt(numBuf[:0], int64(vals[k+j]), 10))
+						used++
+					}
+					k += used
+				default:
+					k++
+				}
+			}
+		case v >= 30 && v <= 37:
+			buf.WriteString(pp.fg[v-30])
+		case v >= 90 && v <= 97:
+			buf.WriteString(pp.fg[8+v-90])
+		case v >= 40 && v <= 47:
+			buf.WriteString(pp.bg[v-40])
+		case v >= 100 && v <= 107:
+			buf.WriteString(pp.bg[8+v-100])
+		default:
+			buf.Write(strconv.AppendInt(numBuf[:0], int64(v), 10))
+		}
+	}
+	buf.WriteByte('m')
+}
+
+func writeRemappedSGRSlow(buf *strings.Builder, params string, pp *precomputedPalette) {
+	parts := strings.Split(params, ";")
+	vals := make([]int, len(parts))
+	for i, part := range parts {
+		v := 0
+		for j := range len(part) {
+			v = v*10 + int(part[j]-'0')
+		}
+		vals[i] = v
+	}
+	buf.WriteString("\x1b[")
+	var numBuf [16]byte
+	for k := 0; k < len(vals); k++ {
+		if k > 0 {
+			buf.WriteByte(';')
+		}
+		v := vals[k]
+		switch {
+		case v == 38 || v == 48 || v == 58:
+			buf.Write(strconv.AppendInt(numBuf[:0], int64(v), 10))
+			if k+1 < len(vals) {
+				sub := vals[k+1]
+				buf.WriteByte(';')
+				buf.Write(strconv.AppendInt(numBuf[:0], int64(sub), 10))
+				switch sub {
+				case 5:
+					if k+2 < len(vals) {
+						buf.WriteByte(';')
+						buf.Write(strconv.AppendInt(numBuf[:0], int64(vals[k+2]), 10))
+						k += 2
+					} else {
+						k++
+					}
+				case 2:
+					used := 1
+					for j := 2; j <= 4 && k+j < len(vals); j++ {
+						buf.WriteByte(';')
+						buf.Write(strconv.AppendInt(numBuf[:0], int64(vals[k+j]), 10))
+						used++
+					}
+					k += used
+				default:
+					k++
+				}
+			}
+		case v >= 30 && v <= 37:
+			buf.WriteString(pp.fg[v-30])
+		case v >= 90 && v <= 97:
+			buf.WriteString(pp.fg[8+v-90])
+		case v >= 40 && v <= 47:
+			buf.WriteString(pp.bg[v-40])
+		case v >= 100 && v <= 107:
+			buf.WriteString(pp.bg[8+v-100])
+		default:
+			buf.Write(strconv.AppendInt(numBuf[:0], int64(v), 10))
+		}
+	}
+	buf.WriteByte('m')
 }
 
 // StripForContext returns s with every escape sequence removed. This is the
