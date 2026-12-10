@@ -1,12 +1,15 @@
 package core
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"charm.land/fantasy"
@@ -86,34 +89,245 @@ func executeReadFS(ctx context.Context, call fantasy.ToolCall, workDir string, i
 		return fantasy.NewTextErrorResponse(fmt.Sprintf("'%s' is a directory, not a file. Use the ls tool to list directory contents.", args.Path)), nil
 	}
 
-	// Reject an oversized image before it is loaded into memory. Text files
-	// are truncated after the read, but an image would be read whole. The
-	// header is sniffed as well as the extension, because readImage routes
-	// by signature: a renamed PNG must not bypass this gate.
-	if info.Size() > media.IngestLimitBytes && looksLikeImage(absPath) {
-		return fantasy.NewTextErrorResponse(fmt.Sprintf(
-			"'%s' is %d bytes, above the %d byte image limit",
-			args.Path, info.Size(), media.IngestLimitBytes)), nil
+	if fs != nil && !looksLikeImage(absPath) {
+		text, err := fs.ReadTextFile(ctx, absPath)
+		if err != nil {
+			return fantasy.NewTextErrorResponse(fmt.Sprintf("failed to read file: %v", err)), nil
+		}
+		return formatReadText(text, args), nil
 	}
 
-	var text string
-	if fs != nil && !looksLikeImage(absPath) {
-		text, err = fs.ReadTextFile(ctx, absPath)
-		if err != nil {
-			return fantasy.NewTextErrorResponse(fmt.Sprintf("failed to read file: %v", err)), nil
+	// Open the file once: sniff the leading bytes to detect images, then either
+	// read the image payload or stream text lines without loading the entire
+	// file into memory.
+	f, err := os.Open(absPath)
+	if err != nil {
+		return fantasy.NewTextErrorResponse(fmt.Sprintf("failed to read file: %v", err)), nil
+	}
+	defer func() { _ = f.Close() }()
+
+	headerBuf := make([]byte, sniffLen)
+	n, readErr := io.ReadFull(f, headerBuf)
+	if readErr != nil && !errors.Is(readErr, io.ErrUnexpectedEOF) && !errors.Is(readErr, io.EOF) {
+		return fantasy.NewTextErrorResponse(fmt.Sprintf("failed to read file: %v", readErr)), nil
+	}
+	header := headerBuf[:n]
+
+	if media.DetectMediaType(header, absPath) != "" {
+		// Reject an oversized image before loading the rest into memory.
+		if info.Size() > media.IngestLimitBytes {
+			return fantasy.NewTextErrorResponse(fmt.Sprintf(
+				"'%s' is %d bytes, above the %d byte image limit",
+				args.Path, info.Size(), media.IngestLimitBytes)), nil
 		}
-	} else {
-		content, err := os.ReadFile(absPath)
-		if err != nil {
-			return fantasy.NewTextErrorResponse(fmt.Sprintf("failed to read file: %v", err)), nil
+		var imgBuf bytes.Buffer
+		if info.Size() > int64(len(header)) {
+			imgBuf.Grow(int(info.Size()))
 		}
-		if resp, ok := readImage(content, absPath, args.Path, imageLimits); ok {
+		imgBuf.Write(header)
+		if !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+			if _, err := io.Copy(&imgBuf, f); err != nil {
+				return fantasy.NewTextErrorResponse(fmt.Sprintf("failed to read file: %v", err)), nil
+			}
+		}
+		if resp, ok := readImage(imgBuf.Bytes(), absPath, args.Path, imageLimits); ok {
 			return resp, nil
 		}
-		text = string(content)
+		return formatReadText(imgBuf.String(), args), nil
 	}
 
-	return formatReadText(text, args), nil
+	var stream io.Reader = bytes.NewReader(header)
+	if !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+		stream = io.MultiReader(bytes.NewReader(header), f)
+	}
+	resp, err := formatReadStream(bufio.NewReaderSize(stream, 64*1024), args)
+	if err != nil {
+		return fantasy.NewTextErrorResponse(fmt.Sprintf("failed to read file: %v", err)), nil
+	}
+	return resp, nil
+}
+
+// formatReadStream streams lines from r without buffering the full file in
+// memory, preserving the line numbering and truncation semantics of
+// formatReadText.
+func formatReadStream(r *bufio.Reader, args readArgs) (fantasy.ToolResponse, error) {
+	offset := 0
+	if args.Offset > 0 {
+		offset = args.Offset - 1
+	}
+
+	maxLines := defaultMaxLines
+	if args.Limit > 0 {
+		maxLines = args.Limit
+	}
+
+	var (
+		result       strings.Builder
+		scratch      []byte
+		totalLines   int
+		keptLines    int
+		hitByteLimit bool
+		reachedEOF   bool
+		numBuf       [24]byte
+	)
+
+	// Skip lines before offset without retaining their bytes.
+	for totalLines < offset {
+		skipped, eof, err := skipStreamLine(r)
+		if err != nil {
+			return fantasy.ToolResponse{}, err
+		}
+		if skipped {
+			totalLines++
+		}
+		if eof {
+			reachedEOF = true
+			break
+		}
+	}
+
+	if reachedEOF {
+		return fantasy.NewTextResponse(fmt.Sprintf("offset %d exceeds file length (%d lines)", args.Offset, totalLines)), nil
+	}
+
+	// Read up to maxLines lines, capping per-line length and total buffered
+	// bytes to avoid large allocations on huge files.
+	for keptLines < maxLines {
+		lineNum := offset + keptLines + 1
+		num := strconv.AppendInt(numBuf[:0], int64(lineNum), 10)
+		prefixLen := len(num) + 2 // "<num>: "
+		maxContent := max(defaultMaxLineLen-prefixLen, 0)
+
+		line, extraBytes, eof, err := readStreamLine(r, maxContent, scratch[:0])
+		if err != nil {
+			return fantasy.ToolResponse{}, err
+		}
+		scratch = line
+		totalLines++
+
+		if !hitByteLimit {
+			result.Write(num)
+			result.WriteString(": ")
+			result.Write(line)
+			if extraBytes > 0 {
+				fmt.Fprintf(&result, "... [%d chars truncated]", extraBytes)
+			}
+			result.WriteByte('\n')
+			if result.Len() > defaultMaxBytes {
+				hitByteLimit = true
+			}
+		}
+		keptLines++
+
+		if eof {
+			reachedEOF = true
+			break
+		}
+		if hitByteLimit {
+			break
+		}
+	}
+
+	// Count remaining lines using a fixed buffer (zero heap allocations) so
+	// the footer reports accurate total line counts.
+	if !reachedEOF {
+		remaining, err := countRemainingLines(r)
+		if err != nil {
+			return fantasy.ToolResponse{}, err
+		}
+		totalLines += remaining
+	}
+
+	output := result.String()
+	if len(output) > defaultMaxBytes {
+		totalOut := strings.Count(output, "\n") + 1
+		output = output[:defaultMaxBytes]
+		if idx := strings.LastIndex(output, "\n"); idx >= 0 {
+			output = output[:idx]
+		}
+		keptOut := strings.Count(output, "\n") + 1
+		output += fmt.Sprintf("\n[truncated %d/%d lines, showing first %d lines]", totalOut-keptOut, totalOut, keptOut)
+	}
+
+	if keptLines < totalLines-offset {
+		output += fmt.Sprintf("\n[showing lines %d-%d of %d total. Use offset=%d to continue reading]",
+			offset+1, offset+keptLines, totalLines, offset+keptLines+1)
+	}
+
+	return fantasy.NewTextResponse(output), nil
+}
+
+// skipStreamLine consumes one '\n'-delimited line from r without retaining it.
+// Returns (true, eof, nil) when a line (possibly empty at EOF) was consumed.
+func skipStreamLine(r *bufio.Reader) (bool, bool, error) {
+	for {
+		_, err := r.ReadSlice('\n')
+		if err == nil {
+			return true, false, nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			return true, true, nil
+		}
+		return false, false, err
+	}
+}
+
+// readStreamLine reads one '\n'-delimited line from r, keeping at most
+// maxBytes bytes in dst and returning the number of discarded trailing bytes.
+func readStreamLine(r *bufio.Reader, maxBytes int, dst []byte) (line []byte, extraBytes int, eof bool, err error) {
+	for {
+		chunk, rerr := r.ReadSlice('\n')
+		hasNL := len(chunk) > 0 && chunk[len(chunk)-1] == '\n'
+		data := chunk
+		if hasNL {
+			data = chunk[:len(chunk)-1]
+		}
+
+		if len(dst) < maxBytes {
+			rem := maxBytes - len(dst)
+			if len(data) > rem {
+				dst = append(dst, data[:rem]...)
+				extraBytes += len(data) - rem
+			} else {
+				dst = append(dst, data...)
+			}
+		} else {
+			extraBytes += len(data)
+		}
+
+		if rerr == nil {
+			return dst, extraBytes, false, nil
+		}
+		if errors.Is(rerr, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(rerr, io.EOF) {
+			return dst, extraBytes, true, nil
+		}
+		return dst, extraBytes, false, rerr
+	}
+}
+
+// countRemainingLines counts how many lines remain in r starting from the
+// current position, matching strings.Split(rest, "\n") semantics.
+func countRemainingLines(r *bufio.Reader) (int, error) {
+	var buf [32 * 1024]byte
+	newlines := 0
+	for {
+		n, err := r.Read(buf[:])
+		if n > 0 {
+			newlines += bytes.Count(buf[:n], []byte{'\n'})
+		}
+		if errors.Is(err, io.EOF) {
+			return newlines + 1, nil
+		}
+		if err != nil {
+			return 0, err
+		}
+	}
 }
 
 // formatReadText numbers the lines of a text file and applies the offset

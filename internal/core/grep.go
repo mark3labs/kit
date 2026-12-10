@@ -1,12 +1,10 @@
 package core
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"os/exec"
 	"strconv"
-	"strings"
 
 	"charm.land/fantasy"
 )
@@ -115,41 +113,30 @@ func executeGrep(ctx context.Context, call fantasy.ToolCall, workDir string) (fa
 
 	rgArgs = append(rgArgs, args.Pattern, searchPath)
 
-	cmd := exec.CommandContext(ctx, "rg", rgArgs...)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	err := cmd.Run()
+	res := runCommandBoundedLines(ctx, "rg", "", rgArgs, limit, defaultMaxBytes, grepMaxLineLen)
 
 	// rg exits with 1 when no matches found (not an error)
-	if err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok {
+	if res.err != nil {
+		if !res.started {
+			// rg not found — fall back to grep
+			return grepFallback(ctx, args, searchPath, limit)
+		}
+		if exitErr, ok := res.err.(*exec.ExitError); ok {
 			if exitErr.ExitCode() == 1 {
 				return fantasy.NewTextResponse("No matches found."), nil
 			}
 			if exitErr.ExitCode() == 2 {
-				return fantasy.NewTextErrorResponse(fmt.Sprintf("grep error: %s", stderr.String())), nil
+				return fantasy.NewTextErrorResponse(fmt.Sprintf("grep error: %s", res.stderr)), nil
 			}
 		}
-		// rg not found — fall back to grep
 		return grepFallback(ctx, args, searchPath, limit)
 	}
 
-	output := stdout.String()
-	if output == "" {
+	if res.lines == 0 {
 		return fantasy.NewTextResponse("No matches found."), nil
 	}
 
-	// Truncate long lines
-	lines := strings.Split(output, "\n")
-	for i, line := range lines {
-		lines[i] = truncateLine(line, grepMaxLineLen)
-	}
-	output = strings.Join(lines, "\n")
-
-	tr := truncateHead(output, limit, defaultMaxBytes)
-	return fantasy.NewTextResponse(tr.Content), nil
+	return fantasy.NewTextResponse(formatBoundedOutput(res)), nil
 }
 
 // grepFallback uses standard grep when rg is not available.
@@ -171,17 +158,10 @@ func grepFallback(ctx context.Context, args grepArgs, searchPath string, limit i
 
 	grepArgs = append(grepArgs, args.Pattern, searchPath)
 
-	cmd := exec.CommandContext(ctx, "grep", grepArgs...)
-	var stdout bytes.Buffer
-	cmd.Stdout = &stdout
-
-	_ = cmd.Run()
-
-	output := stdout.String()
-	if output == "" {
+	res := runCommandBoundedLines(ctx, "grep", "", grepArgs, limit, defaultMaxBytes, grepMaxLineLen)
+	if res.lines == 0 {
 		return fantasy.NewTextResponse("No matches found."), nil
 	}
 
-	tr := truncateHead(output, limit, defaultMaxBytes)
-	return fantasy.NewTextResponse(tr.Content), nil
+	return fantasy.NewTextResponse(formatBoundedOutput(res)), nil
 }

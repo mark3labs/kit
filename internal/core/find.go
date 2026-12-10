@@ -1,12 +1,9 @@
 package core
 
 import (
-	"bytes"
 	"context"
 	"fmt"
-	"os/exec"
 	"strconv"
-	"strings"
 
 	"charm.land/fantasy"
 )
@@ -90,48 +87,26 @@ func findWithFd(ctx context.Context, pattern, searchPath string, limit int) (fan
 		".", // search current or specified path
 	}
 
-	cmd := exec.CommandContext(ctx, "fd", fdArgs...)
-	cmd.Dir = searchPath
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	if err := cmd.Run(); err != nil {
-		return fantasy.ToolResponse{}, fmt.Errorf("fd failed: %w: %s", err, stderr.String())
+	res := runCommandBoundedLines(ctx, "fd", searchPath, fdArgs, limit, defaultMaxBytes, defaultMaxLineLen)
+	if res.err != nil {
+		return fantasy.ToolResponse{}, fmt.Errorf("fd failed: %w: %s", res.err, res.stderr)
 	}
 
-	output := strings.TrimSpace(stdout.String())
-	if output == "" {
+	if res.lines == 0 {
 		return fantasy.NewTextResponse("No files found."), nil
 	}
 
-	tr := truncateHead(output, limit, defaultMaxBytes)
-	return fantasy.NewTextResponse(tr.Content), nil
+	return fantasy.NewTextResponse(formatBoundedOutput(res)), nil
 }
 
 func findWithFind(ctx context.Context, pattern, searchPath string, limit int) (fantasy.ToolResponse, error) {
 	// Use find with -name for simple patterns
 	findArgs := []string{searchPath, "-name", pattern, "-type", "f"}
 
-	cmd := exec.CommandContext(ctx, "find", findArgs...)
-	var stdout bytes.Buffer
-	cmd.Stdout = &stdout
-
-	_ = cmd.Run()
-
-	output := strings.TrimSpace(stdout.String())
-	if output == "" {
+	res := runCommandBoundedLines(ctx, "find", "", findArgs, limit, defaultMaxBytes, defaultMaxLineLen)
+	if res.lines == 0 {
 		return fantasy.NewTextResponse("No files found."), nil
 	}
 
-	// Apply limit
-	lines := strings.Split(output, "\n")
-	if len(lines) > limit {
-		lines = lines[:limit]
-		output = strings.Join(lines, "\n")
-		output += fmt.Sprintf("\n[truncated: showing %d of more results]", limit)
-	}
-
-	tr := truncateHead(output, limit, defaultMaxBytes)
-	return fantasy.NewTextResponse(tr.Content), nil
+	return fantasy.NewTextResponse(formatBoundedOutput(res)), nil
 }
