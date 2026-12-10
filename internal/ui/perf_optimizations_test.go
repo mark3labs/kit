@@ -33,6 +33,15 @@ func TestStreamingReasoningMatchesFullRender(t *testing.T) {
 	}
 }
 
+func TestStreamingReasoningANSI(t *testing.T) {
+	ty := createTypography(style.GetTheme())
+	var sr render.StreamingReasoning
+	body := "\x1b[31mA\nB\x1b[0m"
+	if got, want := sr.Render(body, 60, ty), render.ReasoningContent(body, 60, ty); got != want {
+		t.Fatalf("render(%q) = %q, want %q", body, got, want)
+	}
+}
+
 func TestStreamingReasoningCRLF(t *testing.T) {
 	ty := createTypography(style.GetTheme())
 	var sr render.StreamingReasoning

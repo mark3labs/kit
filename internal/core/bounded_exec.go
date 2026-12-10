@@ -9,7 +9,6 @@ import (
 	"io"
 	"os/exec"
 	"strings"
-	"syscall"
 )
 
 const maxBoundedStderrBytes = 8 * 1024
@@ -141,7 +140,7 @@ func runCommandBoundedLines(
 	}
 
 	// Let Wait close stdout. Closing it here could send SIGPIPE before Kill.
-	killedAtCap := truncated && cmd.Process.Kill() == nil
+	killedAtCap := truncated && killAtOutputCap(cmd.Process)
 
 	waitErr := cmd.Wait()
 	if truncated {
@@ -149,10 +148,8 @@ func runCommandBoundedLines(
 		// caller's own context was cancelled.
 		if ctx.Err() != nil {
 			waitErr = ctx.Err()
-		} else if exitErr, ok := errors.AsType[*exec.ExitError](waitErr); killedAtCap && ok {
-			if status, ok := exitErr.Sys().(syscall.WaitStatus); ok && status.Signal() == syscall.SIGKILL {
-				waitErr = nil
-			}
+		} else if exitErr, ok := errors.AsType[*exec.ExitError](waitErr); killedAtCap && ok && isOutputCapExit(exitErr) {
+			waitErr = nil
 		}
 	}
 

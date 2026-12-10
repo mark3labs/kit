@@ -130,6 +130,11 @@ func (s *StreamingReasoning) Render(content string, width int, ty *herald.Typogr
 		return ""
 	}
 
+	// An escape sequence can set a style that spans multiple lines.
+	if strings.ContainsRune(body, '\x1b') {
+		return renderReasoningSegment(body, width, ty)
+	}
+
 	themeGen := style.ThemeGeneration()
 	if s.width != width || s.themeGen != themeGen || !strings.HasPrefix(body, s.prefix) {
 		s.Reset()
