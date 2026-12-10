@@ -1,6 +1,7 @@
 package session
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/mark3labs/kit/internal/message"
@@ -105,5 +106,20 @@ func TestBuildContextHandlesCycleGracefully(t *testing.T) {
 	// (msg3 is leaf, walks to msg2 -> msg1 -> msg3 (cycle detected, stops))
 	if len(msgs) != 3 {
 		t.Fatalf("expected 3 messages in cycle case, got %d: %+v", len(msgs), msgs)
+	}
+}
+
+func TestMetadataAppendDoesNotVerifyCyclicParent(t *testing.T) {
+	path := writeSessionFile(t, `{"type":"message","id":"loop","parent_id":"loop","timestamp":"2026-01-02T00:00:00Z","role":"user","parts":[]}`)
+	tm, err := OpenTreeSession(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tm.Close() }()
+	if _, err := tm.AppendModelChange("provider", "model"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tm.AppendMessage(newTestMessage("next")); err == nil || !strings.Contains(err.Error(), "cycle") {
+		t.Fatalf("AppendMessage error = %v, want a cycle error", err)
 	}
 }

@@ -158,7 +158,7 @@ func formatReadStream(r *bufio.Reader, args readArgs) (fantasy.ToolResponse, err
 
 	maxLines := defaultMaxLines
 	if args.Limit > 0 {
-		maxLines = args.Limit
+		maxLines = min(args.Limit, defaultMaxLines)
 	}
 
 	var (
@@ -240,13 +240,13 @@ func formatReadStream(r *bufio.Reader, args readArgs) (fantasy.ToolResponse, err
 
 	output := result.String()
 	if len(output) > defaultMaxBytes {
-		totalOut := strings.Count(output, "\n") + 1
+		windowLines := min(totalLines-offset, maxLines)
 		output = output[:defaultMaxBytes]
 		if idx := strings.LastIndex(output, "\n"); idx >= 0 {
 			output = output[:idx]
 		}
-		keptOut := strings.Count(output, "\n") + 1
-		output += fmt.Sprintf("\n[truncated %d/%d lines, showing first %d lines]", totalOut-keptOut, totalOut, keptOut)
+		keptLines = strings.Count(output, "\n") + 1
+		output += fmt.Sprintf("\n[truncated %d/%d lines, showing first %d lines]", windowLines-keptLines, windowLines, keptLines)
 	}
 
 	if keptLines < totalLines-offset {

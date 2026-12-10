@@ -79,8 +79,23 @@ func ReasoningContent(content string, width int, ty *herald.Typography) string {
 	}
 
 	// Match live streaming styling: muted italic text.
-	contentStr := strings.TrimLeft(strings.TrimRight(content, "\n"), " \t\n")
+	contentStr := trimReasoningContent(content)
 	return renderReasoningSegment(contentStr, width, ty)
+}
+
+// Trim line endings as units so a CRLF never leaves a bare carriage return.
+func trimReasoningContent(content string) string {
+	for strings.HasSuffix(content, "\n") {
+		content = strings.TrimSuffix(content[:len(content)-1], "\r")
+	}
+	for {
+		content = strings.TrimLeft(content, " \t\n")
+		rest, ok := strings.CutPrefix(content, "\r\n")
+		if !ok {
+			return content
+		}
+		content = rest
+	}
 }
 
 func renderReasoningSegment(segment string, width int, ty *herald.Typography) string {
@@ -110,7 +125,7 @@ func (s *StreamingReasoning) Reset() {
 // Render returns the styled reasoning content for content at width, reusing
 // cached output for completed leading lines.
 func (s *StreamingReasoning) Render(content string, width int, ty *herald.Typography) string {
-	body := strings.TrimLeft(strings.TrimRight(content, "\n"), " \t\n")
+	body := trimReasoningContent(content)
 	if strings.TrimSpace(body) == "" {
 		return ""
 	}
@@ -123,7 +138,7 @@ func (s *StreamingReasoning) Render(content string, width int, ty *herald.Typogr
 	}
 
 	if lastNL := strings.LastIndexByte(body, '\n'); lastNL >= len(s.prefix) {
-		seg := body[len(s.prefix):lastNL]
+		seg := strings.TrimSuffix(body[len(s.prefix):lastNL], "\r")
 		segRendered := renderReasoningSegment(seg, width, ty)
 		if s.prefix == "" {
 			s.rendered = segRendered

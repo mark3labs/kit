@@ -37,7 +37,10 @@ const maxFileSuggestions = 20
 // re-running git subprocesses on every keystroke during @file completion.
 // Entries are treated as immutable once stored so readers do not need to copy
 // the full slice on every keystroke.
-var fileListCache struct {
+var fileListCache fileListCacheState
+
+type fileListCacheState struct {
+	generation uint64 // changes when a cold lookup replaces the cache
 	mu         sync.Mutex
 	dir        string           // searchDir that produced the cached entries
 	cwd        string           // cwd used for the git query
@@ -68,7 +71,7 @@ func getCachedFileList(searchDir, cwd string) []FileSuggestion {
 		entries := fileListCache.entries
 		if !fileListCache.refreshing {
 			fileListCache.refreshing = true
-			go refreshFileListCache(searchDir, cwd)
+			go refreshFileListCache(searchDir, cwd, fileListCache.generation)
 		}
 		fileListCache.mu.Unlock()
 		return entries
@@ -80,6 +83,7 @@ func getCachedFileList(searchDir, cwd string) []FileSuggestion {
 	files := listFiles(searchDir, cwd)
 
 	fileListCache.mu.Lock()
+	fileListCache.generation++
 	fileListCache.dir = searchDir
 	fileListCache.cwd = cwd
 	fileListCache.entries = files
@@ -89,15 +93,19 @@ func getCachedFileList(searchDir, cwd string) []FileSuggestion {
 	return files
 }
 
-func refreshFileListCache(searchDir, cwd string) {
-	files := listFiles(searchDir, cwd)
-	fileListCache.mu.Lock()
-	defer fileListCache.mu.Unlock()
-	if fileListCache.dir == searchDir && fileListCache.cwd == cwd {
-		fileListCache.entries = files
-		fileListCache.expireAt = time.Now().Add(fileListCacheTTL)
+func refreshFileListCache(searchDir, cwd string, generation uint64) {
+	fileListCache.finishRefresh(generation, listFiles(searchDir, cwd))
+}
+
+func (c *fileListCacheState) finishRefresh(generation uint64, files []FileSuggestion) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.generation != generation {
+		return
 	}
-	fileListCache.refreshing = false
+	c.entries = files
+	c.expireAt = time.Now().Add(fileListCacheTTL)
+	c.refreshing = false
 }
 
 // ExtractAtPrefix checks the current line for an @-file trigger at cursorCol.
@@ -407,8 +415,8 @@ func scoreFilePath(query, path string) int {
 	pathLower := strings.ToLower(path)
 	trimmedLower := strings.TrimSuffix(pathLower, "/")
 	baseNameLower := trimmedLower
-	if slash := strings.LastIndexByte(trimmedLower, '/'); slash >= 0 {
-		baseNameLower = trimmedLower[slash+1:]
+	if _, base, ok := strings.CutLast(trimmedLower, "/"); ok {
+		baseNameLower = base
 	}
 
 	// Exact basename match.

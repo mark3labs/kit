@@ -195,9 +195,9 @@ func TestContinueRecentPicksNewestNonEmptyAndSkipsEmpty(t *testing.T) {
 	olderPath := older.GetFilePath()
 	_ = older.Close()
 
-	// Backdate older so it is outside the tie window.
-	oldTime := time.Now().Add(-10 * time.Second)
-	if err := os.Chtimes(olderPath, oldTime, oldTime); err != nil {
+	// A later copy or fork can have a newer file time but older entries.
+	copyTime := time.Now().Add(10 * time.Second)
+	if err := os.Chtimes(olderPath, copyTime, copyTime); err != nil {
 		t.Fatalf("Chtimes older: %v", err)
 	}
 
@@ -219,7 +219,7 @@ func TestContinueRecentPicksNewestNonEmptyAndSkipsEmpty(t *testing.T) {
 	}
 	emptyPath := empty.GetFilePath()
 	_ = empty.Close()
-	future := time.Now().Add(5 * time.Second)
+	future := time.Now().Add(20 * time.Second)
 	if err := os.Chtimes(emptyPath, future, future); err != nil {
 		t.Fatalf("Chtimes empty: %v", err)
 	}
@@ -248,18 +248,15 @@ func TestForkToNewSessionPersistsAndReopens(t *testing.T) {
 	}
 	defer func() { _ = tm.Close() }()
 
-	var lastID string
 	for i := range 25 {
-		id, err := tm.AppendMessage(newTestMessage(strings.Repeat("a", i+1)))
-		if err != nil {
+		if _, err := tm.AppendMessage(newTestMessage(strings.Repeat("a", i+1))); err != nil {
 			t.Fatalf("AppendMessage %d: %v", i, err)
 		}
-		lastID = id
 	}
 	if _, err := tm.AppendModelChange("anthropic", "claude-sonnet-4"); err != nil {
 		t.Fatalf("AppendModelChange: %v", err)
 	}
-	lastID = tm.GetLeafID()
+	lastID := tm.GetLeafID()
 
 	forked, err := tm.ForkToNewSession(cwd, lastID)
 	if err != nil {

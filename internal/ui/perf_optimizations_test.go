@@ -33,10 +33,33 @@ func TestStreamingReasoningMatchesFullRender(t *testing.T) {
 	}
 }
 
+func TestStreamingReasoningCRLF(t *testing.T) {
+	ty := createTypography(style.GetTheme())
+	var sr render.StreamingReasoning
+	for _, content := range []string{"A\r\nB", "A\r\nB\r\n", "A\r\nB\r\nC"} {
+		got := sr.Render(content, 60, ty)
+		want := render.ReasoningContent(strings.ReplaceAll(content, "\r\n", "\n"), 60, ty)
+		if stripBlockAnsi(got) != stripBlockAnsi(want) {
+			t.Fatalf("render(%q) = %q, want %q", content, got, want)
+		}
+	}
+}
+
+func TestFileListCacheStaleRefresh(t *testing.T) {
+	c := fileListCacheState{generation: 2, refreshing: true, entries: []FileSuggestion{{RelPath: "cached"}}}
+	c.finishRefresh(1, nil)
+	if !c.refreshing || len(c.entries) != 1 || c.entries[0].RelPath != "cached" || !c.expireAt.IsZero() {
+		t.Fatal("stale refresh changed the active cache")
+	}
+	c.finishRefresh(2, []FileSuggestion{{RelPath: "fresh"}})
+	if c.refreshing || len(c.entries) != 1 || c.entries[0].RelPath != "fresh" || c.expireAt.IsZero() {
+		t.Fatal("active refresh did not update the cache")
+	}
+}
+
 func TestStreamingMessageItemReasoningCachesWithinDurationTick(t *testing.T) {
 	item := NewStreamingMessageItem("r1", "reasoning", "test-model")
-	// Set startTime > 1s ago so FormatReasoningDuration uses 0.1s granularity.
-	item.startTime = time.Now().Add(-5 * time.Second)
+	item.finalDuration = 5 * time.Second
 	item.AppendChunk("Thinking step 1\nThinking step 2\n")
 
 	first := item.Render(80)
@@ -81,6 +104,12 @@ func TestFuzzyCharacterMatchZeroAllocsAndUnicode(t *testing.T) {
 }
 
 func TestGetFileSuggestionsGitSinglePassAndImmutableCache(t *testing.T) {
+	for _, key := range []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"} {
+		t.Setenv(key, "") // Restore the original value after the test.
+		if err := os.Unsetenv(key); err != nil {
+			t.Fatal(err)
+		}
+	}
 	dir := t.TempDir()
 	cmd := exec.Command("git", "init", "-q")
 	cmd.Dir = dir

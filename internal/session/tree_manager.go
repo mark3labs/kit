@@ -686,11 +686,12 @@ func openTreeSessionLocked(path string) (*TreeManager, error) {
 // ContinueRecent finds the most recently modified session for the given cwd,
 // or creates a new one if none exists.
 func ContinueRecent(cwd string) (*TreeManager, error) {
-	path, ok := findMostRecentSessionPath(DefaultSessionDir(cwd))
-	if !ok {
+	// Forks preserve entry timestamps, so file modification times cannot rank them.
+	sessions, err := ListSessions(cwd)
+	if err != nil || len(sessions) == 0 {
 		return CreateTreeSession(cwd)
 	}
-	return OpenTreeSession(path)
+	return OpenTreeSession(sessions[0].Path)
 }
 
 // InMemoryTreeSession creates a tree session that is not persisted to disk.
@@ -838,15 +839,7 @@ func (tm *TreeManager) commitEntriesLocked(entries []any, lines [][]byte) ([]str
 			return nil, fmt.Errorf("session file is not open; refusing to append to %q", tm.filePath)
 		}
 		// In-memory session: index updates are the whole persistence.
-		ids := make([]string, len(entries))
-		for i, entry := range entries {
-			tm.addEntryToIndex(entry)
-			ids[i] = tm.EntryID(entry)
-		}
-		lastID := tm.EntryID(entries[len(entries)-1])
-		tm.leafID = lastID
-		tm.verifiedLeafID = lastID
-		return ids, nil
+		return tm.indexCommittedEntriesLocked(entries), nil
 	}
 
 	// Phases 2-4 — serialize against every other manager of the same file,
@@ -891,15 +884,22 @@ func (tm *TreeManager) commitEntriesLocked(entries []any, lines [][]byte) ([]str
 	}
 
 	// Phase 4 — the step is on stable storage; now the in-memory view.
+	return tm.indexCommittedEntriesLocked(entries), nil
+}
+
+func (tm *TreeManager) indexCommittedEntriesLocked(entries []any) []string {
 	ids := make([]string, len(entries))
 	for i, entry := range entries {
 		tm.addEntryToIndex(entry)
 		ids[i] = tm.EntryID(entry)
+		// Metadata appends need not validate the parent chain. A fresh entry
+		// is cycle-free only if it is a root or extends a verified parent.
+		if parent := tm.entryParentID(entry); parent == "" || parent == tm.verifiedLeafID {
+			tm.verifiedLeafID = ids[i]
+		}
 	}
-	lastID := tm.EntryID(entries[len(entries)-1])
-	tm.leafID = lastID
-	tm.verifiedLeafID = lastID
-	return ids, nil
+	tm.leafID = ids[len(ids)-1]
+	return ids
 }
 
 // rollbackStep undoes a partially persisted step: the file is cut back to
@@ -1620,7 +1620,6 @@ func (tm *TreeManager) commitLeafLocked(entry any, id, what string) (string, err
 		return "", fmt.Errorf("failed to flush %s: %w", what, err)
 	}
 	tm.leafID = id
-	tm.verifiedLeafID = id
 	return id, nil
 }
 
