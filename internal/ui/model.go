@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/fnv"
+	"hash/maphash"
 	"image"
 	"os"
 	"os/exec"
@@ -284,6 +284,10 @@ type ToolRendererData struct {
 	// body content, or empty to fall back to builtin/default renderer.
 	RenderBody func(toolResult string, isError bool, width int) string
 }
+
+// gfxHashSeed is the process-wide seed for hashing rendered frames when
+// directly-placed terminal images are active.
+var gfxHashSeed = maphash.MakeSeed()
 
 // noopCmd is a sentinel tea.Cmd returned by handlers that have consumed an
 // event but produce no side-effects. It returns a nil Msg which BubbleTea
@@ -2679,16 +2683,16 @@ func (m *AppModel) View() tea.View {
 
 	// Notice a repaint. The renderer scrolls the screen to update it, and a
 	// terminal scrolls its images along with the text, so any change to the
-	// frame can move an image that is not part of the frame. Hashing the
-	// content is how a directly-placed image learns it must be drawn again.
-	h := fnv.New64a()
-	_, _ = h.Write([]byte(finalContent))
-	if sum := h.Sum64(); sum != m.gfxContentHash {
-		m.gfxContentHash = sum
-		// Only a frame that still shows an image needs one drawn. The hash is
-		// updated either way, so that a frame rendered while no image was
-		// attached cannot later be mistaken for an unchanged screen.
-		m.gfxDirty = m.gfxDirty || m.gfxPlacement != ""
+	// frame can move an image that is not part of the frame. Hash only when
+	// a directly-placed image is active; maphash.String avoids copying
+	// finalContent into a temporary byte slice on every frame.
+	if m.gfxPlacement != "" {
+		if sum := maphash.String(gfxHashSeed, finalContent); sum != m.gfxContentHash {
+			m.gfxContentHash = sum
+			m.gfxDirty = true
+		}
+	} else {
+		m.gfxContentHash = 0
 	}
 
 	v := tea.NewView(finalContent)

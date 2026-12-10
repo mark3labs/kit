@@ -79,14 +79,78 @@ func ReasoningContent(content string, width int, ty *herald.Typography) string {
 	}
 
 	// Match live streaming styling: muted italic text.
-	lines := strings.Split(strings.TrimRight(content, "\n"), "\n")
-	contentStr := strings.TrimLeft(strings.Join(lines, "\n"), " \t\n")
-	contentStr = wrapText(contentStr, style.ContentWidth(width))
-	// Reasoning carries no marker, so like assistant prose it is indented to
-	// the shared content column. Left at column 0 it sits two columns outside
-	// every other block and the left margin reads ragged.
-	contentStr = style.Indent(contentStr, style.ContentOffset)
-	return style.GetCachedStyles().Muted.Render(ty.Italic(contentStr))
+	contentStr := strings.TrimLeft(strings.TrimRight(content, "\n"), " \t\n")
+	return renderReasoningSegment(contentStr, width, ty)
+}
+
+func renderReasoningSegment(segment string, width int, ty *herald.Typography) string {
+	if segment == "" {
+		return ""
+	}
+	wrapped := wrapText(segment, style.ContentWidth(width))
+	indented := style.Indent(wrapped, style.ContentOffset)
+	return style.GetCachedStyles().Muted.Render(ty.Italic(indented))
+}
+
+// StreamingReasoning incrementally renders a growing reasoning trace so each
+// streaming flush wraps and styles only newly completed lines plus the
+// trailing incomplete line, avoiding O(N^2) work on long thinking traces.
+type StreamingReasoning struct {
+	prefix   string
+	rendered string
+	width    int
+	themeGen uint64
+}
+
+// Reset clears any cached prefix.
+func (s *StreamingReasoning) Reset() {
+	*s = StreamingReasoning{}
+}
+
+// Render returns the styled reasoning content for content at width, reusing
+// cached output for completed leading lines.
+func (s *StreamingReasoning) Render(content string, width int, ty *herald.Typography) string {
+	body := strings.TrimLeft(strings.TrimRight(content, "\n"), " \t\n")
+	if strings.TrimSpace(body) == "" {
+		return ""
+	}
+
+	themeGen := style.ThemeGeneration()
+	if s.width != width || s.themeGen != themeGen || !strings.HasPrefix(body, s.prefix) {
+		s.Reset()
+		s.width = width
+		s.themeGen = themeGen
+	}
+
+	if lastNL := strings.LastIndexByte(body, '\n'); lastNL >= len(s.prefix) {
+		seg := body[len(s.prefix):lastNL]
+		segRendered := renderReasoningSegment(seg, width, ty)
+		if s.prefix == "" {
+			s.rendered = segRendered
+		} else {
+			s.rendered += "\n" + segRendered
+		}
+		s.prefix = body[:lastNL+1]
+	}
+
+	tail := body[len(s.prefix):]
+	tailRendered := renderReasoningSegment(tail, width, ty)
+	if s.prefix == "" {
+		return tailRendered
+	}
+	return s.rendered + "\n" + tailRendered
+}
+
+// FormatReasoningDuration formats a reasoning duration in milliseconds for the
+// "Thought for ..." label, or returns "" when duration <= 0.
+func FormatReasoningDuration(duration int64) string {
+	if duration <= 0 {
+		return ""
+	}
+	if duration < 1000 {
+		return fmt.Sprintf("%dms", duration)
+	}
+	return fmt.Sprintf("%.1fs", float64(duration)/1000)
 }
 
 // ReasoningBlockFromContent composes a pre-rendered reasoning content block
@@ -100,22 +164,17 @@ func ReasoningBlockFromContent(renderedContent string, duration int64, theme sty
 
 	// Build label based on duration
 	var label string
-	if duration > 0 {
-		var durationStr string
-		if duration < 1000 {
-			durationStr = fmt.Sprintf("%dms", duration)
-		} else {
-			durationStr = fmt.Sprintf("%.1fs", float64(duration)/1000)
-		}
+	if durationStr := FormatReasoningDuration(duration); durationStr != "" {
 		label = cs.VeryMuted.Render("Thought for ") + cs.Accent.Render(durationStr)
 	} else {
 		label = cs.VeryMuted.Render("Thought")
 	}
 	// The label is part of the block, so it sits in the same column as the
-	// content above it.
+	// content above it. Append the 1-line bottom gap directly instead of
+	// running lipgloss MarginBottom over the entire rendered reasoning body.
 	label = style.Indent(label, style.ContentOffset)
 
-	return styleMarginBottom(theme, renderedContent+"\n"+label)
+	return renderedContent + "\n" + label + "\n"
 }
 
 // AlertBody prepares content for a herald alert.
