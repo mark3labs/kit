@@ -101,15 +101,10 @@ func loadCachedEnvelope() cacheEnvelope {
 	if err != nil {
 		return cacheEnvelope{}
 	}
-	providers, err := decodeModels(data)
+	env, err := decodeCachedEnvelope(data)
 	if err != nil {
 		return cacheEnvelope{}
 	}
-	var env cacheEnvelope
-	if err := json.Unmarshal(data, &env); err != nil || env.Version != cacheSchemaVersion {
-		return cacheEnvelope{}
-	}
-	env.Providers = providers
 	return env
 }
 

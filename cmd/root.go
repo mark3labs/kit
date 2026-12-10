@@ -228,9 +228,11 @@ func InitConfig() {
 		fmt.Fprintf(os.Stderr, "%v\n", err)
 		os.Exit(1)
 	}
-	// Rebuild the model registry now that viper has the config loaded,
-	// so customModels defined in the config file are picked up.
-	models.ReloadGlobalRegistry()
+	// Invalidate any cached model registry now that viper has the config
+	// loaded, so customModels and provider overrides are picked up lazily
+	// on first model lookup without slowing down commands that never touch
+	// the catalog.
+	models.ResetGlobalRegistry()
 }
 
 // remoteSubcommandSelected reports whether the invoked command line

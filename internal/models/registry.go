@@ -947,8 +947,8 @@ func (r *ModelsRegistry) ValidateModelString(modelString string) error {
 // loaded after init. The pointer is atomic so ReloadGlobalRegistry can swap
 // in a fresh registry while other goroutines are reading the old one.
 var (
-	globalRegistryOnce sync.Once
-	globalRegistry     atomic.Pointer[ModelsRegistry]
+	globalRegistryMu sync.Mutex
+	globalRegistry   atomic.Pointer[ModelsRegistry]
 )
 
 // GetGlobalRegistry returns the global models registry instance, building it
@@ -957,19 +957,30 @@ func GetGlobalRegistry() *ModelsRegistry {
 	if r := globalRegistry.Load(); r != nil {
 		return r
 	}
-	globalRegistryOnce.Do(func() {
-		// CompareAndSwap rather than Store: if ReloadGlobalRegistry already
-		// ran (the CLI reloads right after loading config), keep that
-		// config-aware registry instead of building a second one over it.
-		if globalRegistry.Load() == nil {
-			globalRegistry.CompareAndSwap(nil, NewModelsRegistry())
-		}
-	})
-	return globalRegistry.Load()
+	globalRegistryMu.Lock()
+	defer globalRegistryMu.Unlock()
+	if r := globalRegistry.Load(); r != nil {
+		return r
+	}
+	r := NewModelsRegistry()
+	globalRegistry.Store(r)
+	return r
 }
 
 // ReloadGlobalRegistry rebuilds the global registry from the current
 // data sources (cache → embedded). Call after updating the cache.
 func ReloadGlobalRegistry() {
+	globalRegistryMu.Lock()
+	defer globalRegistryMu.Unlock()
 	globalRegistry.Store(NewModelsRegistry())
+}
+
+// ResetGlobalRegistry discards any cached global registry so the next
+// GetGlobalRegistry call rebuilds it lazily from current configuration.
+// Call after loading config so commands that never query models avoid
+// paying the catalog decode cost at startup.
+func ResetGlobalRegistry() {
+	globalRegistryMu.Lock()
+	defer globalRegistryMu.Unlock()
+	globalRegistry.Store(nil)
 }
