@@ -2,6 +2,7 @@ package ui
 
 import (
 	"strings"
+	"unicode/utf8"
 
 	"github.com/mark3labs/kit/internal/ui/commands"
 )
@@ -116,34 +117,49 @@ func fuzzyScore(query string, cmd *commands.SlashCommand) int {
 }
 
 // fuzzyCharacterMatch performs character-by-character fuzzy matching using
-// rune-safe iteration so multi-byte Unicode characters are handled correctly.
+// rune-safe iteration without allocating []rune slices.
 // Returns a positive score if all query runes appear in order within target.
 func fuzzyCharacterMatch(query, target string) int {
-	qRunes := []rune(query)
-	tRunes := []rune(target)
-	if len(qRunes) > len(tRunes) {
+	if query == "" {
+		return 100
+	}
+	if len(query) > len(target) && utf8.RuneCountInString(query) > utf8.RuneCountInString(target) {
 		return 0
 	}
 
-	qi := 0
 	score := 100
 	consecutiveMatches := 0
 
-	for ti := 0; ti < len(tRunes) && qi < len(qRunes); ti++ {
-		if tRunes[ti] == qRunes[qi] {
-			qi++
+	qi := 0
+	qRune, qSize := decodeRuneFast(query, qi)
+
+	for ti := 0; ti < len(target) && qi < len(query); {
+		tRune, tSize := decodeRuneFast(target, ti)
+		ti += tSize
+		if tRune == qRune {
+			qi += qSize
 			consecutiveMatches++
 			score += consecutiveMatches * 10
+			if qi < len(query) {
+				qRune, qSize = decodeRuneFast(query, qi)
+			}
 		} else {
 			consecutiveMatches = 0
 			score -= 5
 		}
 	}
 
-	// Must match all characters in query
-	if qi < len(qRunes) {
+	// Must match all characters in query.
+	if qi < len(query) {
 		return 0
 	}
 
 	return score
+}
+
+func decodeRuneFast(s string, i int) (rune, int) {
+	if b := s[i]; b < utf8.RuneSelf {
+		return rune(b), 1
+	}
+	return utf8.DecodeRuneInString(s[i:])
 }

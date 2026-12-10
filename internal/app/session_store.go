@@ -182,7 +182,7 @@ func (a *App) systemPromptEntry(systemPrompt, fallbackModelID string) ([]byte, e
 	if tm == nil {
 		return nil, ErrNoSession
 	}
-	_, provider, modelID := tm.BuildContext()
+	provider, modelID := tm.LatestModel()
 	if modelID == "" {
 		modelID = fallbackModelID
 	}

@@ -99,9 +99,13 @@ func (tm *TreeManager) validateParentChainLocked(parentID string, newEntryID str
 	if _, ok := tm.index[parentID]; !ok {
 		return fmt.Errorf("parent entry %q does not exist", parentID)
 	}
-	// Check for existing cycles in the parent chain
+	if parentID == tm.verifiedLeafID {
+		return nil
+	}
+	// Check for existing cycles in the parent chain.
 	if cycle, entry := tm.detectCycleLocked(parentID); cycle {
 		return fmt.Errorf("existing cycle detected at entry %q in parent chain", entry)
 	}
+	tm.verifiedLeafID = parentID
 	return nil
 }

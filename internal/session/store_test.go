@@ -180,3 +180,108 @@ func TestExtractSessionInfo_HeadScanEdgeCases(t *testing.T) {
 		}
 	})
 }
+
+func TestContinueRecentPicksNewestNonEmptyAndSkipsEmpty(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	cwd := t.TempDir()
+
+	older, err := CreateTreeSession(cwd)
+	if err != nil {
+		t.Fatalf("CreateTreeSession older: %v", err)
+	}
+	if _, err := older.AppendMessage(newTestMessage("older")); err != nil {
+		t.Fatalf("AppendMessage older: %v", err)
+	}
+	olderPath := older.GetFilePath()
+	_ = older.Close()
+
+	// A later copy or fork can have a newer file time but older entries.
+	copyTime := time.Now().Add(10 * time.Second)
+	if err := os.Chtimes(olderPath, copyTime, copyTime); err != nil {
+		t.Fatalf("Chtimes older: %v", err)
+	}
+
+	newest, err := CreateTreeSession(cwd)
+	if err != nil {
+		t.Fatalf("CreateTreeSession newest: %v", err)
+	}
+	if _, err := newest.AppendMessage(newTestMessage("newest")); err != nil {
+		t.Fatalf("AppendMessage newest: %v", err)
+	}
+	newestID := newest.GetSessionID()
+	_ = newest.Close()
+
+	// Create an empty session with an even newer mtime; ContinueRecent must
+	// skip (and clean up) it and resume `newest`.
+	empty, err := CreateTreeSession(cwd)
+	if err != nil {
+		t.Fatalf("CreateTreeSession empty: %v", err)
+	}
+	emptyPath := empty.GetFilePath()
+	_ = empty.Close()
+	future := time.Now().Add(20 * time.Second)
+	if err := os.Chtimes(emptyPath, future, future); err != nil {
+		t.Fatalf("Chtimes empty: %v", err)
+	}
+
+	resumed, err := ContinueRecent(cwd)
+	if err != nil {
+		t.Fatalf("ContinueRecent: %v", err)
+	}
+	defer func() { _ = resumed.Close() }()
+
+	if resumed.GetSessionID() != newestID {
+		t.Fatalf("ContinueRecent opened %q, want %q", resumed.GetSessionID(), newestID)
+	}
+	if _, err := os.Stat(emptyPath); !os.IsNotExist(err) {
+		t.Errorf("expected empty session %q to be cleaned up, stat err=%v", emptyPath, err)
+	}
+}
+
+func TestForkToNewSessionPersistsAndReopens(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	cwd := t.TempDir()
+
+	tm, err := CreateTreeSession(cwd)
+	if err != nil {
+		t.Fatalf("CreateTreeSession: %v", err)
+	}
+	defer func() { _ = tm.Close() }()
+
+	for i := range 25 {
+		if _, err := tm.AppendMessage(newTestMessage(strings.Repeat("a", i+1))); err != nil {
+			t.Fatalf("AppendMessage %d: %v", i, err)
+		}
+	}
+	if _, err := tm.AppendModelChange("anthropic", "claude-sonnet-4"); err != nil {
+		t.Fatalf("AppendModelChange: %v", err)
+	}
+	lastID := tm.GetLeafID()
+
+	forked, err := tm.ForkToNewSession(cwd, lastID)
+	if err != nil {
+		t.Fatalf("ForkToNewSession: %v", err)
+	}
+	forkPath := forked.GetFilePath()
+	if err := forked.Close(); err != nil {
+		t.Fatalf("Close forked: %v", err)
+	}
+
+	reopened, err := OpenTreeSession(forkPath)
+	if err != nil {
+		t.Fatalf("OpenTreeSession forked: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+
+	msgs, provider, modelID := reopened.BuildContext()
+	if len(msgs) != 25 {
+		t.Fatalf("len(msgs) = %d, want 25", len(msgs))
+	}
+	if provider != "anthropic" || modelID != "claude-sonnet-4" {
+		t.Fatalf("BuildContext model = (%q, %q), want (anthropic, claude-sonnet-4)", provider, modelID)
+	}
+	lp, lm := reopened.LatestModel()
+	if lp != provider || lm != modelID {
+		t.Fatalf("LatestModel = (%q, %q), want (%q, %q)", lp, lm, provider, modelID)
+	}
+}

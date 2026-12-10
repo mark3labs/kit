@@ -96,6 +96,11 @@ type TreeManager struct {
 	// the case the rollback path exists for.
 	syncHook func() error
 
+	// verifiedLeafID records the last leaf ID whose ancestor chain was verified
+	// to be cycle-free. Appending a fresh entry to verifiedLeafID preserves
+	// acyclicity in O(1), avoiding an O(depth) walk on every append.
+	verifiedLeafID string
+
 	// llmCache holds the decoded LLM messages of each MessageEntry. It has
 	// its own mutex because it is filled lazily by readers holding only
 	// mu.RLock. See llmMessagesLocked.
@@ -236,6 +241,10 @@ func (tm *TreeManager) ForkToNewSession(cwd string, targetID string) (*TreeManag
 		}
 	}
 
+	// Collect all entries to write into the forked session, then flush and
+	// sync once instead of paying an fsync per entry.
+	var forkedEntries []any
+
 	var preCompLeafID string
 	var prePrevID string
 	for _, ext := range allExt {
@@ -247,10 +256,7 @@ func (tm *TreeManager) ForkToNewSession(cwd string, targetID string) (*TreeManag
 				ExtType: ext.ExtType,
 				Data:    ext.Data,
 			}
-			if err := newTm.appendAndPersist(copied); err != nil {
-				_ = newTm.Close()
-				return nil, fmt.Errorf("failed to copy pre-compaction extension entry: %w", err)
-			}
+			forkedEntries = append(forkedEntries, copied)
 			prePrevID = newID
 			preCompLeafID = newID
 		}
@@ -352,22 +358,32 @@ func (tm *TreeManager) ForkToNewSession(cwd string, targetID string) (*TreeManag
 		}
 
 		if newEntry != nil {
-			if err := newTm.appendAndPersist(newEntry); err != nil {
-				_ = f.Close()
-				return nil, fmt.Errorf("failed to copy entry: %w", err)
-			}
+			forkedEntries = append(forkedEntries, newEntry)
 			prevNewID = newID
 		}
 	}
 
-	// Flush all buffered writes from the fork in a single syscall.
+	for _, entry := range forkedEntries {
+		if err := newTm.writeEntry(entry); err != nil {
+			_ = newTm.Close()
+			return nil, fmt.Errorf("failed to copy entry: %w", err)
+		}
+		newTm.addEntryToIndex(entry)
+	}
+
+	// Flush and sync all buffered writes from the fork in one pass.
 	if err := newTm.flushLocked(); err != nil {
-		_ = f.Close()
+		_ = newTm.Close()
 		return nil, fmt.Errorf("failed to flush forked session: %w", err)
+	}
+	if err := newTm.file.Sync(); err != nil {
+		_ = newTm.Close()
+		return nil, fmt.Errorf("failed to sync forked session: %w", err)
 	}
 
 	// Set the leaf to the last entry in the new session.
 	newTm.leafID = prevNewID
+	newTm.verifiedLeafID = prevNewID
 
 	return newTm, nil
 }
@@ -670,11 +686,11 @@ func openTreeSessionLocked(path string) (*TreeManager, error) {
 // ContinueRecent finds the most recently modified session for the given cwd,
 // or creates a new one if none exists.
 func ContinueRecent(cwd string) (*TreeManager, error) {
+	// Forks preserve entry timestamps, so file modification times cannot rank them.
 	sessions, err := ListSessions(cwd)
 	if err != nil || len(sessions) == 0 {
 		return CreateTreeSession(cwd)
 	}
-	// sessions are sorted by modified time (newest first).
 	return OpenTreeSession(sessions[0].Path)
 }
 
@@ -823,13 +839,7 @@ func (tm *TreeManager) commitEntriesLocked(entries []any, lines [][]byte) ([]str
 			return nil, fmt.Errorf("session file is not open; refusing to append to %q", tm.filePath)
 		}
 		// In-memory session: index updates are the whole persistence.
-		ids := make([]string, len(entries))
-		for i, entry := range entries {
-			tm.addEntryToIndex(entry)
-			ids[i] = tm.EntryID(entry)
-		}
-		tm.leafID = tm.EntryID(entries[len(entries)-1])
-		return ids, nil
+		return tm.indexCommittedEntriesLocked(entries), nil
 	}
 
 	// Phases 2-4 — serialize against every other manager of the same file,
@@ -874,13 +884,22 @@ func (tm *TreeManager) commitEntriesLocked(entries []any, lines [][]byte) ([]str
 	}
 
 	// Phase 4 — the step is on stable storage; now the in-memory view.
+	return tm.indexCommittedEntriesLocked(entries), nil
+}
+
+func (tm *TreeManager) indexCommittedEntriesLocked(entries []any) []string {
 	ids := make([]string, len(entries))
 	for i, entry := range entries {
 		tm.addEntryToIndex(entry)
 		ids[i] = tm.EntryID(entry)
+		// Metadata appends need not validate the parent chain. A fresh entry
+		// is cycle-free only if it is a root or extends a verified parent.
+		if parent := tm.entryParentID(entry); parent == "" || parent == tm.verifiedLeafID {
+			tm.verifiedLeafID = ids[i]
+		}
 	}
-	tm.leafID = tm.EntryID(entries[len(entries)-1])
-	return ids, nil
+	tm.leafID = ids[len(ids)-1]
+	return ids
 }
 
 // rollbackStep undoes a partially persisted step: the file is cut back to
@@ -1180,12 +1199,54 @@ func (tm *TreeManager) BuildContext() (messages []fantasy.Message, provider stri
 	tm.mu.RLock()
 	defer tm.mu.RUnlock()
 
+	if len(tm.entries) > 0 {
+		messages = make([]fantasy.Message, 0, len(tm.entries))
+	}
 	provider, modelID = tm.walkContextLocked(func(_ string, msgs []fantasy.Message) {
 		for _, msg := range msgs {
 			messages = append(messages, cloneLLMMessage(msg))
 		}
 	})
 	return messages, provider, modelID
+}
+
+// LatestModel returns the most recent model/provider settings along the active
+// branch without decoding or cloning message payloads.
+func (tm *TreeManager) LatestModel() (provider, modelID string) {
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+
+	if tm.leafID == "" {
+		return "", ""
+	}
+	branch := tm.getBranchLocked(tm.leafID)
+	for _, entry := range slices.Backward(branch) {
+		if mc, ok := entry.(*ModelChangeEntry); ok {
+			return mc.Provider, mc.ModelID
+		}
+		if c, ok := entry.(*CompactionEntry); ok {
+			if c.FirstKeptEntryID != "" {
+				found := false
+				for _, e := range tm.entries {
+					eid := tm.EntryID(e)
+					if !found {
+						if eid != c.FirstKeptEntryID {
+							continue
+						}
+						found = true
+					}
+					if eid == c.ID {
+						break
+					}
+					if mc, ok := e.(*ModelChangeEntry); ok {
+						provider, modelID = mc.Provider, mc.ModelID
+					}
+				}
+			}
+			return provider, modelID
+		}
+	}
+	return "", ""
 }
 
 // cloneLLMMessage returns a copy of msg that shares no mutable memory with

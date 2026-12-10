@@ -93,18 +93,54 @@ func TestReloadGlobalRegistryPicksUpConfig(t *testing.T) {
 	}
 }
 
+// TestResetGlobalRegistryLazyRebuild verifies that ResetGlobalRegistry clears
+// the cached registry without eagerly decoding the catalog, and that the next
+// GetGlobalRegistry call rebuilds with updated config.
+func TestResetGlobalRegistryLazyRebuild(t *testing.T) {
+	if os.Getenv(reloadProbeEnv) == "" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestResetGlobalRegistryLazyRebuild$", "-test.v")
+		cmd.Env = append(os.Environ(), reloadProbeEnv+"=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("probe failed: %v\n%s", err, out)
+		}
+		return
+	}
+
+	viper.Set("customModels", map[string]any{
+		"reset-registry-test-model": map[string]any{
+			"name":  "Reset Registry Test",
+			"limit": map[string]any{"context": 8192, "output": 1024},
+		},
+	})
+
+	ResetGlobalRegistry()
+	if globalRegistry.Load() != nil {
+		t.Fatal("ResetGlobalRegistry eagerly built the global registry")
+	}
+	got := GetGlobalRegistry()
+	if got == nil {
+		t.Fatal("GetGlobalRegistry returned nil after ResetGlobalRegistry")
+	}
+	if got.LookupModel("custom", "reset-registry-test-model") == nil {
+		t.Fatal("custom model from config not visible after ResetGlobalRegistry")
+	}
+}
+
 // TestGlobalRegistryConcurrentAccess must pass under -race: readers and
 // reloads may overlap, e.g. a model lookup during a cache update.
 func TestGlobalRegistryConcurrentAccess(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := range 16 {
 		wg.Go(func() {
-			if i%4 == 0 {
+			switch i % 4 {
+			case 0:
 				ReloadGlobalRegistry()
-				return
-			}
-			if GetGlobalRegistry() == nil {
-				t.Error("GetGlobalRegistry returned nil")
+			case 1:
+				ResetGlobalRegistry()
+			default:
+				if GetGlobalRegistry() == nil {
+					t.Error("GetGlobalRegistry returned nil")
+				}
 			}
 		})
 	}

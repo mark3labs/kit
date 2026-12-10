@@ -35,47 +35,77 @@ const maxFileSuggestions = 20
 
 // fileListCache caches the result of listFiles() keyed by directory to avoid
 // re-running git subprocesses on every keystroke during @file completion.
-var fileListCache struct {
-	mu       sync.Mutex
-	dir      string           // searchDir that produced the cached entries
-	cwd      string           // cwd used for the git query
-	entries  []FileSuggestion // cached file list
-	expireAt time.Time        // when the cache entry expires
+// Entries are treated as immutable once stored so readers do not need to copy
+// the full slice on every keystroke.
+var fileListCache fileListCacheState
+
+type fileListCacheState struct {
+	generation uint64 // changes when a cold lookup replaces the cache
+	mu         sync.Mutex
+	dir        string           // searchDir that produced the cached entries
+	cwd        string           // cwd used for the git query
+	entries    []FileSuggestion // immutable cached file list
+	expireAt   time.Time        // when the cache entry expires
+	refreshing bool             // true while a background refresh is in flight
 }
 
 // fileListCacheTTL controls how long a cached file list stays valid.
-// During rapid typing the list is reused; after the TTL a fresh git
-// ls-files is executed so newly created files become visible.
+// During rapid typing the list is reused; after the TTL a background refresh
+// runs so the UI thread never blocks on git while typing.
 const fileListCacheTTL = 3 * time.Second
 
-// getCachedFileList returns the file list for searchDir, using a short-lived
-// cache to avoid repeated subprocess calls during @file autocompletion.
+// getCachedFileList returns an immutable slice of files for searchDir. On a
+// cold cache miss it loads synchronously; on TTL expiry for an already-cached
+// directory it returns the cached slice immediately and refreshes in the
+// background. Callers must not mutate the returned slice.
 func getCachedFileList(searchDir, cwd string) []FileSuggestion {
 	fileListCache.mu.Lock()
-	defer fileListCache.mu.Unlock()
-
 	now := time.Now()
-	if fileListCache.dir == searchDir &&
-		fileListCache.cwd == cwd &&
-		now.Before(fileListCache.expireAt) {
-		// Return a copy so callers can mutate (e.g. prepend baseDir).
-		cp := make([]FileSuggestion, len(fileListCache.entries))
-		copy(cp, fileListCache.entries)
-		return cp
+	sameDir := fileListCache.dir == searchDir && fileListCache.cwd == cwd
+	if sameDir && now.Before(fileListCache.expireAt) {
+		entries := fileListCache.entries
+		fileListCache.mu.Unlock()
+		return entries
 	}
+	if sameDir && fileListCache.entries != nil {
+		entries := fileListCache.entries
+		if !fileListCache.refreshing {
+			fileListCache.refreshing = true
+			go refreshFileListCache(searchDir, cwd, fileListCache.generation)
+		}
+		fileListCache.mu.Unlock()
+		return entries
+	}
+	fileListCache.mu.Unlock()
 
-	// Cache miss or expired — run the real (potentially expensive) lookup.
+	// Cold miss or different directory — run lookup synchronously without
+	// holding the lock.
 	files := listFiles(searchDir, cwd)
 
+	fileListCache.mu.Lock()
+	fileListCache.generation++
 	fileListCache.dir = searchDir
 	fileListCache.cwd = cwd
 	fileListCache.entries = files
-	fileListCache.expireAt = now.Add(fileListCacheTTL)
+	fileListCache.expireAt = time.Now().Add(fileListCacheTTL)
+	fileListCache.refreshing = false
+	fileListCache.mu.Unlock()
+	return files
+}
 
-	// Return a copy.
-	cp := make([]FileSuggestion, len(files))
-	copy(cp, files)
-	return cp
+func refreshFileListCache(searchDir, cwd string, generation uint64) {
+	fileListCache.finishRefresh(generation, listFiles(searchDir, cwd))
+}
+
+func (c *fileListCacheState) finishRefresh(generation uint64, files []FileSuggestion) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.generation != generation {
+		return
+	}
+	c.entries = files
+	c.expireAt = time.Now().Add(fileListCacheTTL)
+	c.refreshing = false
 }
 
 // ExtractAtPrefix checks the current line for an @-file trigger at cursorCol.
@@ -178,14 +208,7 @@ func GetFileSuggestions(prefix string, cwd string) []FileSuggestion {
 		return nil
 	}
 
-	// Prepend baseDir so results display as "cmd/main.go" not just "main.go".
-	if baseDir != "" {
-		for i := range files {
-			files[i].RelPath = baseDir + files[i].RelPath
-		}
-	}
-
-	return fuzzyFilterFiles(files, prefix, query)
+	return fuzzyFilterFiles(files, baseDir, prefix, query)
 }
 
 // splitPrefixPath separates a prefix like "cmd/kit/m" into
@@ -231,46 +254,28 @@ func listFiles(searchDir, cwd string) []FileSuggestion {
 	return listFilesReadDir(searchDir)
 }
 
-// listFilesGit uses `git ls-files` and `git ls-files --others --exclude-standard`
-// to list tracked and untracked-but-not-ignored files.
-func listFilesGit(searchDir, cwd string) []FileSuggestion {
-	// Check if we're in a git repo.
-	check := exec.Command("git", "rev-parse", "--show-toplevel")
-	check.Dir = cwd
-	if err := check.Run(); err != nil {
+// listFilesGit uses a single `git ls-files --cached --others --exclude-standard`
+// invocation to list tracked and untracked-but-not-ignored files. When searchDir
+// is not inside a git repository git exits non-zero and we return nil so the
+// caller falls back to os.ReadDir.
+func listFilesGit(searchDir, _ string) []FileSuggestion {
+	cmd := exec.Command("git", "ls-files", "--cached", "--others", "--exclude-standard")
+	cmd.Dir = searchDir
+	out, err := cmd.Output()
+	if err != nil {
 		return nil
 	}
 
 	seen := make(map[string]bool)
 	var results []FileSuggestion
 
-	// Tracked files.
-	cmd := exec.Command("git", "ls-files")
-	cmd.Dir = searchDir
-	out, err := cmd.Output()
-	if err == nil {
-		for line := range strings.SplitSeq(strings.TrimSpace(string(out)), "\n") {
-			if line == "" {
-				continue
-			}
-			// Normalize separators.
-			line = filepath.ToSlash(line)
-			addFileEntries(&results, seen, line, searchDir)
+	for line := range strings.SplitSeq(strings.TrimSpace(string(out)), "\n") {
+		if line == "" {
+			continue
 		}
-	}
-
-	// Untracked, non-ignored files.
-	cmd2 := exec.Command("git", "ls-files", "--others", "--exclude-standard")
-	cmd2.Dir = searchDir
-	out2, err := cmd2.Output()
-	if err == nil {
-		for line := range strings.SplitSeq(strings.TrimSpace(string(out2)), "\n") {
-			if line == "" {
-				continue
-			}
-			line = filepath.ToSlash(line)
-			addFileEntries(&results, seen, line, searchDir)
-		}
+		// Normalize separators.
+		line = filepath.ToSlash(line)
+		addFileEntries(&results, seen, line, searchDir)
 	}
 
 	if len(results) == 0 {
@@ -334,44 +339,47 @@ func listFilesReadDir(dir string) []FileSuggestion {
 // fuzzyFilterFiles scores and filters file suggestions against the query,
 // returning the top maxFileSuggestions results sorted by score descending.
 // Directories are boosted slightly so they appear near the top.
-func fuzzyFilterFiles(files []FileSuggestion, fullPrefix, query string) []FileSuggestion {
+// files is treated as immutable; baseDir is prepended only to returned entries.
+func fuzzyFilterFiles(files []FileSuggestion, baseDir, fullPrefix, query string) []FileSuggestion {
 	if query == "" && fullPrefix == "" {
-		// No filter — return all (capped).
-		if len(files) > maxFileSuggestions {
-			files = files[:maxFileSuggestions]
-		}
-		return files
+		// No filter — return a small copy (capped).
+		n := min(len(files), maxFileSuggestions)
+		out := make([]FileSuggestion, n)
+		copy(out, files[:n])
+		return out
 	}
 
 	// When there's a base dir but no query (e.g. "cmd/"), show everything
 	// in that directory.
 	if query == "" {
-		var filtered []FileSuggestion
+		out := make([]FileSuggestion, 0, min(len(files), maxFileSuggestions))
 		for i := range files {
-			if strings.HasPrefix(files[i].RelPath, fullPrefix) {
-				// Only show direct children of the base directory.
-				rest := files[i].RelPath[len(fullPrefix):]
-				if rest == "" {
-					continue
-				}
-				filtered = append(filtered, files[i])
+			if files[i].RelPath == "" {
+				continue
+			}
+			entry := files[i]
+			if baseDir != "" {
+				entry.RelPath = baseDir + entry.RelPath
+			}
+			if !strings.HasPrefix(entry.RelPath, fullPrefix) || len(entry.RelPath) == len(fullPrefix) {
+				continue
+			}
+			out = append(out, entry)
+			if len(out) >= maxFileSuggestions {
+				break
 			}
 		}
-		if len(filtered) > maxFileSuggestions {
-			filtered = filtered[:maxFileSuggestions]
-		}
-		return filtered
+		return out
 	}
 
 	var scored []FileSuggestion
 	queryLower := strings.ToLower(query)
 
 	for i := range files {
-		path := files[i].RelPath
-		// When we have a fullPrefix with a dir component, only consider
-		// files under that directory.
-		if fullPrefix != query && !strings.HasPrefix(path, fullPrefix[:len(fullPrefix)-len(query)]) {
-			continue
+		relPath := files[i].RelPath
+		path := relPath
+		if baseDir != "" {
+			path = baseDir + relPath
 		}
 
 		score := scoreFilePath(queryLower, path)
@@ -384,8 +392,10 @@ func fuzzyFilterFiles(files []FileSuggestion, fullPrefix, query string) []FileSu
 			score += 10
 		}
 
-		files[i].Score = score
-		scored = append(scored, files[i])
+		entry := files[i]
+		entry.RelPath = path
+		entry.Score = score
+		scored = append(scored, entry)
 	}
 
 	// Sort by score descending.
@@ -403,8 +413,11 @@ func fuzzyFilterFiles(files []FileSuggestion, fullPrefix, query string) []FileSu
 // Returns 0 if there is no match.
 func scoreFilePath(query, path string) int {
 	pathLower := strings.ToLower(path)
-	baseName := filepath.Base(strings.TrimSuffix(path, "/"))
-	baseNameLower := strings.ToLower(baseName)
+	trimmedLower := strings.TrimSuffix(pathLower, "/")
+	baseNameLower := trimmedLower
+	if _, base, ok := strings.CutLast(trimmedLower, "/"); ok {
+		baseNameLower = base
+	}
 
 	// Exact basename match.
 	if baseNameLower == query {
@@ -413,12 +426,12 @@ func scoreFilePath(query, path string) int {
 
 	// Basename starts with query.
 	if strings.HasPrefix(baseNameLower, query) {
-		return 800 - len(baseName) + len(query)
+		return 800 - len(baseNameLower) + len(query)
 	}
 
 	// Basename contains query as substring.
 	if strings.Contains(baseNameLower, query) {
-		return 500 - len(baseName) + len(query)
+		return 500 - len(baseNameLower) + len(query)
 	}
 
 	// Full path contains query as substring.

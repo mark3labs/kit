@@ -274,11 +274,14 @@ type StreamingMessageItem struct {
 	cachedWidth   int
 
 	// reasoningContent caches the expensive styled/wrapped content portion
-	// of a reasoning block. While streaming, the live duration label changes
-	// every frame but the content only changes when a chunk arrives — so the
-	// content render is cached separately and composed with a fresh label.
+	// of a reasoning block. While streaming, the live duration label only
+	// changes when its formatted text changes (e.g. every 100ms past 1s), so
+	// both the incremental content render and the composed full render are
+	// cached across frames.
 	reasoningContent      string
 	reasoningContentWidth int
+	cachedDurationLabel   string
+	reasoningStream       render.StreamingReasoning
 
 	// renderCost is how long the most recent full content render took (the
 	// markdown pass for assistant text, the wrap/style pass for reasoning).
@@ -335,63 +338,79 @@ func (s *StreamingMessageItem) Render(width int) string {
 	if s.stale() {
 		s.cachedRender = ""
 		s.cachedWidth = -1
+		s.cachedDurationLabel = ""
 		s.reasoningContentWidth = -1
+		s.reasoningStream.Reset()
 		s.stamp()
-	}
-
-	// Serve from cache when valid. Reasoning blocks are only cached once
-	// complete (frozen duration); assistant blocks cache immediately.
-	if s.cachedWidth == width && s.cachedRender != "" {
-		return s.cachedRender
 	}
 
 	var rendered string
 	if s.role == "reasoning" {
-		// Calculate duration in milliseconds for render.ReasoningBlockFromContent
+		// Calculate duration in milliseconds for render.ReasoningBlockFromContent.
 		var durationMs int64
 		if s.finalDuration > 0 {
 			durationMs = s.finalDuration.Milliseconds()
 		} else if !s.startTime.IsZero() {
 			durationMs = time.Since(s.startTime).Milliseconds()
 		}
-		// The styled/wrapped content is cached separately from the live
-		// duration label: only the label changes per frame while streaming,
-		// so the expensive part renders once per chunk instead of per frame.
+		durationLabel := render.FormatReasoningDuration(durationMs)
+
+		// Serve from cache when width and formatted duration label match.
+		if s.cachedWidth == width && s.cachedRender != "" &&
+			(!s.streaming || s.cachedDurationLabel == durationLabel) {
+			return s.cachedRender
+		}
+
+		// Re-render reasoning content only when width or content changed.
+		// While streaming, use the incremental line renderer to avoid O(N^2)
+		// re-wrapping across long thinking traces.
 		if s.reasoningContentWidth != width {
 			start := time.Now()
-			s.reasoningContent = render.ReasoningContent(
-				s.content.String(), width, createTypography(style.GetTheme()))
+			if s.streaming {
+				s.reasoningContent = s.reasoningStream.Render(
+					s.content.String(), width, createTypography(style.GetTheme()))
+			} else {
+				s.reasoningContent = render.ReasoningContent(
+					s.content.String(), width, createTypography(style.GetTheme()))
+			}
 			s.renderCost = time.Since(start)
 			s.reasoningContentWidth = width
 		}
 		rendered = render.ReasoningBlockFromContent(s.reasoningContent, durationMs, style.GetTheme())
-	} else {
-		// Render as assistant message
-		start := time.Now()
-		content := s.content.String()
-		switch {
-		case !s.streaming:
-			rendered = render.AssistantBlock(content, width, style.GetTheme())
-		case strings.TrimSpace(content) == "":
-			rendered = ""
-		default:
-			md := s.md.Render(content, render.AssistantMarkdownWidth(width))
-			rendered = render.AssistantBlockFromMarkdown(md, style.GetTheme())
+		if s.incomplete {
+			rendered += "\n[Incomplete output]"
 		}
-		s.renderCost = time.Since(start)
+		s.cachedRender = rendered
+		s.cachedWidth = width
+		s.cachedDurationLabel = durationLabel
+		return rendered
 	}
+
+	// Serve from cache when valid.
+	if s.cachedWidth == width && s.cachedRender != "" {
+		return s.cachedRender
+	}
+
+	// Render as assistant message
+	start := time.Now()
+	content := s.content.String()
+	switch {
+	case !s.streaming:
+		rendered = render.AssistantBlock(content, width, style.GetTheme())
+	case strings.TrimSpace(content) == "":
+		rendered = ""
+	default:
+		md := s.md.Render(content, render.AssistantMarkdownWidth(width))
+		rendered = render.AssistantBlockFromMarkdown(md, style.GetTheme())
+	}
+	s.renderCost = time.Since(start)
 
 	if s.incomplete {
 		rendered += "\n[Incomplete output]"
 	}
 
-	// Cache the full render. A streaming reasoning block needs its live
-	// duration label re-rendered every frame, so it is only cached once
-	// MarkComplete freezes the duration.
-	if s.role != "reasoning" || !s.streaming {
-		s.cachedRender = rendered
-		s.cachedWidth = width
-	}
+	s.cachedRender = rendered
+	s.cachedWidth = width
 	return rendered
 }
 
@@ -443,13 +462,17 @@ func (s *StreamingMessageItem) MarkComplete() {
 		s.cachedWidth = -1
 	}
 	s.streaming = false
-	// Freeze the duration for reasoning blocks
-	if s.role == "reasoning" && !s.startTime.IsZero() {
-		s.finalDuration = time.Since(s.startTime)
-		// Invalidate any full-render cache so the frozen duration label is
-		// rendered (and from now on cached) on the next Render call.
+	// Freeze the duration for reasoning blocks and switch from incremental
+	// streaming rendering to one full final render.
+	if s.role == "reasoning" {
+		if !s.startTime.IsZero() {
+			s.finalDuration = time.Since(s.startTime)
+		}
+		s.reasoningStream.Reset()
+		s.reasoningContentWidth = -1
 		s.cachedRender = ""
 		s.cachedWidth = -1
+		s.cachedDurationLabel = ""
 	}
 }
 
