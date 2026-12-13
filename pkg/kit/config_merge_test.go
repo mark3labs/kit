@@ -375,6 +375,66 @@ func TestInitConfig_RelativePathBasePerKey(t *testing.T) {
 	}
 }
 
+// TestInitConfig_McpServerEntriesAreAtomic checks that a same-named MCP
+// server entry in the project file replaces the home entry whole. Field-by-
+// field merging could keep the home legacy "transport: stdio" and "command"
+// on the project's "type: remote" entry, and GetTransportType checks
+// Transport first — the project remote server would spawn the home command
+// as a local process.
+func TestInitConfig_McpServerEntriesAreAtomic(t *testing.T) {
+	home := t.TempDir()
+	proj := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Chdir(proj)
+	clearKitEnv(t)
+
+	writeConfigFile(t, home, `
+mcpServers:
+  shared:
+    transport: stdio
+    command: "home-server"
+  home-only:
+    type: local
+    command: ["true"]
+`)
+	writeConfigFile(t, proj, `
+mcpServers:
+  shared:
+    type: remote
+    url: "https://example.com/mcp"
+`)
+
+	v := initConfigIsolated(t)
+
+	servers := v.GetStringMap("mcpServers")
+	if len(servers) != 2 {
+		t.Fatalf("mcpServers = %v; want shared and home-only", servers)
+	}
+
+	// The project entry stands alone: no home transport or command.
+	shared, ok := servers["shared"].(map[string]any)
+	if !ok {
+		t.Fatalf("shared entry has type %T; want map", servers["shared"])
+	}
+	if _, present := shared["transport"]; present {
+		t.Errorf("shared.transport = %v; want absent (home entry replaced whole)", shared["transport"])
+	}
+	if _, present := shared["command"]; present {
+		t.Errorf("shared.command = %v; want absent (home entry replaced whole)", shared["command"])
+	}
+	if got := shared["type"]; got != "remote" {
+		t.Errorf("shared.type = %v; want remote", got)
+	}
+	if got := shared["url"]; got != "https://example.com/mcp" {
+		t.Errorf("shared.url = %v; want https://example.com/mcp", got)
+	}
+
+	// A server defined only in the home file survives.
+	if _, ok := servers["home-only"]; !ok {
+		t.Errorf("mcpServers missing home-only")
+	}
+}
+
 func TestDeepMergeMaps(t *testing.T) {
 	base := map[string]any{
 		"a": 1.0,

@@ -326,6 +326,17 @@ func deepMergeMaps(base, overlay map[string]any) map[string]any {
 	out := make(map[string]any, len(base)+len(overlay))
 	maps.Copy(out, base)
 	for k, ov := range overlay {
+		// Entries under an atomic key are units: a same-named entry from
+		// the overlay replaces the base entry whole instead of merging
+		// field by field.
+		if isAtomicMergeKey(k) {
+			if bm, ok := out[k].(map[string]any); ok {
+				if om, ok := ov.(map[string]any); ok {
+					out[k] = replaceEntries(bm, om)
+					continue
+				}
+			}
+		}
 		if bm, ok := out[k].(map[string]any); ok {
 			if om, ok := ov.(map[string]any); ok {
 				out[k] = deepMergeMaps(bm, om)
@@ -334,6 +345,35 @@ func deepMergeMaps(base, overlay map[string]any) map[string]any {
 		}
 		out[k] = ov
 	}
+	return out
+}
+
+// atomicMergeKeys lists top-level map keys whose entries are units. A
+// same-named entry present in both config files is replaced wholesale by the
+// overlay's entry instead of merging field by field. Merging MCP server
+// definitions field by field can produce an invalid mix: a home legacy
+// "transport: stdio" field surviving on a project "type: remote" entry makes
+// GetTransportType pick stdio, so the project's remote server would spawn the
+// home command as a local process.
+var atomicMergeKeys = []string{"mcpServers"}
+
+// isAtomicMergeKey reports whether key names an atomic-entry map. Keys are
+// matched case-insensitively, like Viper keys.
+func isAtomicMergeKey(key string) bool {
+	for _, k := range atomicMergeKeys {
+		if strings.EqualFold(key, k) {
+			return true
+		}
+	}
+	return false
+}
+
+// replaceEntries returns a copy of base where every overlay entry replaces
+// the same-named base entry whole.
+func replaceEntries(base, overlay map[string]any) map[string]any {
+	out := make(map[string]any, len(base)+len(overlay))
+	maps.Copy(out, base)
+	maps.Copy(out, overlay)
 	return out
 }
 
