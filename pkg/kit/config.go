@@ -1,12 +1,18 @@
 package kit
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/mark3labs/kit/internal/config"
+
 	"github.com/spf13/viper"
+	"gopkg.in/yaml.v3"
 )
 
 // defaultSystemPrompt is the built-in system prompt used when no custom
@@ -163,30 +169,245 @@ func initConfig(v *viper.Viper, configFile string, debug, bare, createDefault bo
 	// Current directory has higher priority than home directory. Bare mode
 	// drops the working directory entirely so an unfamiliar project cannot
 	// inject settings simply because Kit was started inside it.
+	//
+	// Viper's ReadInConfig loads only the FIRST file it finds. A project
+	// .kit.yml therefore used to hide the home .kit.yml completely: every
+	// key in the home file (customModels, mcpServers, model, ...) was lost.
+	// When both files exist we now load and deep-merge them instead, with
+	// the project file winning per key.
+	projectPath := ""
 	if !bare {
-		v.AddConfigPath(".")
+		projectPath = findConfigFile(".")
 	}
-	v.AddConfigPath(home)
+	homePath := findConfigFile(home)
+	if projectPath != "" && sameFile(projectPath, homePath) {
+		// Started inside the home directory: one file, no merge.
+		homePath, projectPath = projectPath, ""
+	}
 
-	configLoaded := false
+	if projectPath != "" && homePath != "" {
+		if err := mergeConfigFiles(v, homePath, projectPath); err != nil {
+			return err
+		}
+		return nil
+	}
 
-	v.SetConfigName(".kit")
-	if err := v.ReadInConfig(); err == nil {
-		configPath := v.ConfigFileUsed()
-		if err := loadConfigWithEnvSubstitution(v, configPath); err != nil {
-			if strings.Contains(err.Error(), "environment variable substitution failed") {
-				return fmt.Errorf("error reading config file '%s': %w", configPath, err)
+	loadedPath := projectPath
+	if loadedPath == "" {
+		loadedPath = homePath
+	}
+	if loadedPath == "" {
+		if debug {
+			fmt.Fprintf(os.Stderr, "No config file found in current directory or home directory\n")
+		}
+		return nil
+	}
+	return loadConfigWithEnvSubstitution(v, loadedPath)
+}
+
+// configExts lists the config file extensions findConfigFile probes, in the
+// same priority order viper uses (json before yaml). loadConfigWith-
+// Substitution decodes only JSON and YAML, so other extensions viper
+// supports are not probed here.
+var configExts = []string{"json", "yaml", "yml"}
+
+// findConfigFile returns the absolute path of the first existing
+// .kit.{json,yaml,yml} file in dir, or "" when the directory holds none.
+func findConfigFile(dir string) string {
+	for _, ext := range configExts {
+		p := filepath.Join(dir, ".kit."+ext)
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			if abs, err := filepath.Abs(p); err == nil {
+				return abs
 			}
-		} else {
-			configLoaded = true
+			return p
 		}
 	}
+	return ""
+}
 
-	if !configLoaded && debug {
-		fmt.Fprintf(os.Stderr, "No config file found in current directory or home directory\n")
+// sameFile reports whether two config paths point at the same file.
+func sameFile(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	absA, err := filepath.Abs(a)
+	if err != nil {
+		return false
+	}
+	absB, err := filepath.Abs(b)
+	if err != nil {
+		return false
+	}
+	return filepath.Clean(absA) == filepath.Clean(absB)
+}
+
+// mergeConfigFiles loads both config files into v and deep-merges them.
+// overlay (the project file) wins per key: nested maps merge recursively,
+// every other value (scalars, lists) is replaced whole. Environment
+// substitution runs on each file before the merge. KIT_* env overrides keep
+// working because the merged document goes through v.ReadConfig, and env
+// variables still win over file values at read time.
+func mergeConfigFiles(v *viper.Viper, base, overlay string) error {
+	baseMap, err := parseConfigFileMap(base)
+	if err != nil {
+		return err
+	}
+	overlayMap, err := parseConfigFileMap(overlay)
+	if err != nil {
+		return err
 	}
 
+	// Viper lowercases every key when it reads a config. Lowercase both
+	// maps before the merge so key matching is deterministic when the two
+	// files spell the same key differently (e.g. "baseUrl" vs "baseurl").
+	data, err := yaml.Marshal(deepMergeMaps(insensitiviseMap(baseMap), insensitiviseMap(overlayMap)))
+	if err != nil {
+		return fmt.Errorf("error merging config files: %w", err)
+	}
+
+	// Record the base directory per top-level key: a value inherited from
+	// the home file keeps resolving relative paths against the home
+	// directory, while a project value resolves against the project
+	// directory. SetConfigPath(overlay) is the fallback for keys with no
+	// recorded file and resets stale per-key entries.
+	config.SetConfigPath(overlay)
+	for k := range baseMap {
+		config.SetConfigPathForKey(k, base)
+	}
+	for k := range overlayMap {
+		config.SetConfigPathForKey(k, overlay)
+	}
+
+	v.SetConfigType("yaml")
+	if err := v.ReadConfig(bytes.NewReader(data)); err != nil {
+		return fmt.Errorf("error merging config files: %w", err)
+	}
 	return nil
+}
+
+// parseConfigFileMap reads one config file, expands ${ENV_VAR} references,
+// and decodes it into a generic map. A failed substitution returns an error
+// whose text callers can identify (see initConfig's history).
+func parseConfigFileMap(path string) (map[string]any, error) {
+	rawContent, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read config file: %w", err)
+	}
+
+	substituter := &config.EnvSubstituter{}
+	processedContent, err := substituter.SubstituteEnvVars(string(rawContent))
+	if err != nil {
+		return nil, fmt.Errorf("environment variable substitution failed: %w", err)
+	}
+
+	var out map[string]any
+	if strings.HasSuffix(path, ".json") {
+		err = json.Unmarshal([]byte(processedContent), &out)
+	} else {
+		err = yaml.Unmarshal([]byte(processedContent), &out)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse config file '%s': %w", path, err)
+	}
+	return out, nil
+}
+
+// deepMergeMaps merges overlay into base. Keys present in both merge
+// recursively when both values are maps; every other value from overlay
+// replaces the base value. Neither input is modified.
+func deepMergeMaps(base, overlay map[string]any) map[string]any {
+	if base == nil {
+		return overlay
+	}
+	if overlay == nil {
+		return base
+	}
+	out := make(map[string]any, len(base)+len(overlay))
+	maps.Copy(out, base)
+	for k, ov := range overlay {
+		// Entries under an atomic key are units: a same-named entry from
+		// the overlay replaces the base entry whole instead of merging
+		// field by field.
+		if isAtomicMergeKey(k) {
+			if bm, ok := out[k].(map[string]any); ok {
+				if om, ok := ov.(map[string]any); ok {
+					out[k] = replaceEntries(bm, om)
+					continue
+				}
+			}
+		}
+		if bm, ok := out[k].(map[string]any); ok {
+			if om, ok := ov.(map[string]any); ok {
+				out[k] = deepMergeMaps(bm, om)
+				continue
+			}
+		}
+		out[k] = ov
+	}
+	return out
+}
+
+// atomicMergeKeys lists top-level map keys whose entries are units. A
+// same-named entry present in both config files is replaced wholesale by the
+// overlay's entry instead of merging field by field. Merging MCP server
+// definitions field by field can produce an invalid mix: a home legacy
+// "transport: stdio" field surviving on a project "type: remote" entry makes
+// GetTransportType pick stdio, so the project's remote server would spawn the
+// home command as a local process.
+var atomicMergeKeys = []string{"mcpServers"}
+
+// isAtomicMergeKey reports whether key names an atomic-entry map. Keys are
+// matched case-insensitively, like Viper keys.
+func isAtomicMergeKey(key string) bool {
+	for _, k := range atomicMergeKeys {
+		if strings.EqualFold(key, k) {
+			return true
+		}
+	}
+	return false
+}
+
+// replaceEntries returns a copy of base where every overlay entry replaces
+// the same-named base entry whole.
+func replaceEntries(base, overlay map[string]any) map[string]any {
+	out := make(map[string]any, len(base)+len(overlay))
+	maps.Copy(out, base)
+	maps.Copy(out, overlay)
+	return out
+}
+
+// insensitiviseMap returns a copy of m with every key lowercased, recursing
+// into nested maps and slices. This mirrors what viper does when it reads a
+// config file, so the merge can match keys the same way viper will see them.
+func insensitiviseMap(m map[string]any) map[string]any {
+	out := make(map[string]any, len(m))
+	for k, val := range m {
+		var lower any
+		switch tv := val.(type) {
+		case map[string]any:
+			lower = insensitiviseMap(tv)
+		case []any:
+			lower = insensitiviseSlice(tv)
+		default:
+			lower = val
+		}
+		out[strings.ToLower(k)] = lower
+	}
+	return out
+}
+
+// insensitiviseSlice lowercases keys in every map inside a slice.
+func insensitiviseSlice(s []any) []any {
+	out := make([]any, len(s))
+	for i, val := range s {
+		if m, ok := val.(map[string]any); ok {
+			out[i] = insensitiviseMap(m)
+			continue
+		}
+		out[i] = val
+	}
+	return out
 }
 
 // loadConfigWithEnvSubstitution loads a config file with ${ENV_VAR} expansion
