@@ -634,6 +634,163 @@ func TestExecuteEdit_CRLFNormalization(t *testing.T) {
 	}
 }
 
+// An edit must change only the bytes it replaces. The line endings of all the
+// other lines stay as they were, and new_text gets the line ending of the file.
+func TestExecuteEdit_KeepsLineEndings(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		edits   []Edit
+		want    string
+	}{
+		{
+			name:    "CRLF file, one line",
+			content: "line1\r\nline2\r\nline3\r\n",
+			edits:   []Edit{{OldText: "line2", NewText: "LINE2"}},
+			want:    "line1\r\nLINE2\r\nline3\r\n",
+		},
+		{
+			name:    "CRLF file, new_text with two lines",
+			content: "line1\r\nline2\r\nline3\r\n",
+			edits:   []Edit{{OldText: "line2", NewText: "LINE2\nadded"}},
+			want:    "line1\r\nLINE2\r\nadded\r\nline3\r\n",
+		},
+		{
+			name:    "CRLF file, old_text and new_text with CRLF",
+			content: "line1\r\nline2\r\nline3\r\n",
+			edits:   []Edit{{OldText: "line1\r\nline2\r\n", NewText: "LINE1\r\nLINE2\r\n"}},
+			want:    "LINE1\r\nLINE2\r\nline3\r\n",
+		},
+		{
+			name:    "CRLF file, remove a line",
+			content: "line1\r\nline2\r\nline3\r\n",
+			edits:   []Edit{{OldText: "line2\n", NewText: ""}},
+			want:    "line1\r\nline3\r\n",
+		},
+		{
+			name:    "CRLF file, old_text starts with a newline",
+			content: "line1\r\nline2\r\nline3\r\n",
+			edits:   []Edit{{OldText: "\nline2", NewText: ""}},
+			want:    "line1\r\nline3\r\n",
+		},
+		{
+			name:    "CRLF file, no final newline",
+			content: "line1\r\nline2\r\nline3",
+			edits:   []Edit{{OldText: "line3", NewText: "LINE3"}},
+			want:    "line1\r\nline2\r\nLINE3",
+		},
+		{
+			name:    "CRLF file, edits out of order and adjacent",
+			content: "line1\r\nline2\r\nline3\r\nline4\r\n",
+			edits: []Edit{
+				{OldText: "line4", NewText: "LINE4\nadded"},
+				{OldText: "line2", NewText: "LINE2"},
+				{OldText: "line1\n", NewText: "LINE1\nadded\n"},
+			},
+			want: "LINE1\r\nadded\r\nLINE2\r\nline3\r\nLINE4\r\nadded\r\n",
+		},
+		{
+			name:    "CRLF file, multi-byte text before the match",
+			content: "\ufeffñ€\r\n日本語 😀\r\nline3\r\n",
+			edits:   []Edit{{OldText: "line3", NewText: "é"}},
+			want:    "\ufeffñ€\r\n日本語 😀\r\né\r\n",
+		},
+		{
+			name:    "CRLF file, fuzzy match",
+			content: "line1\r\nsay “hi”  \r\nline3 \r\n",
+			edits:   []Edit{{OldText: "say \"hi\"\nline3", NewText: "say \"bye\"\nLINE3"}},
+			want:    "line1\r\nsay \"bye\"\r\nLINE3\r\n",
+		},
+		{
+			name:    "CRLF file with a lone CR",
+			content: "a\rb\r\nline2\r\nc\r\r\n",
+			edits:   []Edit{{OldText: "line2", NewText: "LINE2"}},
+			want:    "a\rb\r\nLINE2\r\nc\r\r\n",
+		},
+		{
+			name:    "mixed file, more CRLF than LF",
+			content: "line1\r\nline2\nline3\r\n",
+			edits:   []Edit{{OldText: "line3", NewText: "LINE3\nadded"}},
+			want:    "line1\r\nline2\nLINE3\r\nadded\r\n",
+		},
+		{
+			name:    "mixed file, more LF than CRLF",
+			content: "line1\r\nline2\nline3\n",
+			edits:   []Edit{{OldText: "line3", NewText: "LINE3\nadded"}},
+			want:    "line1\r\nline2\nLINE3\nadded\n",
+		},
+		{
+			name:    "mixed file, as many CRLF as LF",
+			content: "line1\r\nline2\n",
+			edits:   []Edit{{OldText: "line2", NewText: "LINE2\nadded"}},
+			want:    "line1\r\nLINE2\nadded\n",
+		},
+		{
+			name:    "LF file",
+			content: "line1\nline2\nline3\n",
+			edits:   []Edit{{OldText: "line2", NewText: "LINE2\r\nadded"}},
+			want:    "line1\nLINE2\nadded\nline3\n",
+		},
+		{
+			name:    "LF file with a lone CR",
+			content: "a\rb\nline2\n",
+			edits:   []Edit{{OldText: "line2", NewText: "LINE2"}},
+			want:    "a\rb\nLINE2\n",
+		},
+		{
+			name:    "no line ending",
+			content: "line1",
+			edits:   []Edit{{OldText: "line1", NewText: "LINE1\nadded"}},
+			want:    "LINE1\nadded",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "file.txt")
+			writeFileOrFail(t, path, tt.content)
+
+			input, _ := json.Marshal(editArgs{Path: path, Edits: tt.edits})
+			resp, err := executeEdit(t.Context(), fantasy.ToolCall{Input: string(input)}, dir)
+			if err != nil {
+				t.Fatalf("executeEdit error: %v", err)
+			}
+			if resp.IsError {
+				t.Fatalf("tool returned error: %s", resp.Content)
+			}
+
+			got, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("failed to read the file: %v", err)
+			}
+			if string(got) != tt.want {
+				t.Errorf("file after the edit:\n got %q\nwant %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// The diff compares the two sides with LF line endings, so an edit of one line
+// in a CRLF file shows one changed line.
+func TestExecuteEdit_CRLFDiffShowsOnlyTheEdit(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "crlf.txt")
+	writeFileOrFail(t, path, "line1\r\nline2\r\nline3\r\n")
+
+	input, _ := json.Marshal(editArgs{
+		Path:  path,
+		Edits: []Edit{{OldText: "line2", NewText: "LINE2"}},
+	})
+	resp, err := executeEdit(t.Context(), fantasy.ToolCall{Input: string(input)}, dir)
+	if err != nil {
+		t.Fatalf("executeEdit error: %v", err)
+	}
+	if want := " line1\n-line2\n+LINE2\n line3\n"; !strings.Contains(resp.Content, want) {
+		t.Errorf("diff does not contain %q, got: %q", want, resp.Content)
+	}
+}
+
 func TestExecuteEdit_MissingPath(t *testing.T) {
 	input, _ := json.Marshal(editArgs{
 		Edits: []Edit{{
