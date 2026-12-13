@@ -657,7 +657,10 @@ func FilepathOr[T any](key string, value *T) error {
 				absPath = filepath.Join(home, absPath[2:])
 			}
 			if !filepath.IsAbs(absPath) {
-				base := GetConfigPath()
+				// Resolve against the file that set this key, so a value
+				// inherited from a merged config keeps its own base
+				// directory. Fall back to the process-wide config path.
+				base := ConfigPathForKey(key)
 				if base == "" {
 					fmt.Fprintf(os.Stderr, "unable to build relative path to config.")
 					os.Exit(1)
@@ -685,17 +688,20 @@ func FilepathOr[T any](key string, value *T) error {
 }
 
 var (
-	configPathMu sync.RWMutex
-	configPath   string
+	configPathMu   sync.RWMutex
+	configPath     string
+	keyConfigPaths map[string]string
 )
 
 // SetConfigPath sets the configuration file path for resolving relative paths
 // in configuration values. This should be called when the configuration file
-// location is known. It is safe for concurrent use.
+// location is known. It clears any per-key paths recorded with
+// SetConfigPathForKey. It is safe for concurrent use.
 func SetConfigPath(path string) {
 	configPathMu.Lock()
 	defer configPathMu.Unlock()
 	configPath = path
+	keyConfigPaths = nil
 }
 
 // GetConfigPath returns the configuration file path previously set via
@@ -703,6 +709,31 @@ func SetConfigPath(path string) {
 func GetConfigPath() string {
 	configPathMu.RLock()
 	defer configPathMu.RUnlock()
+	return configPath
+}
+
+// SetConfigPathForKey records the config file that set a configuration key,
+// so relative paths in that key's value resolve against its directory even
+// when a merged config loaded several files. Keys are matched
+// case-insensitively, like Viper keys. It is safe for concurrent use.
+func SetConfigPathForKey(key, path string) {
+	configPathMu.Lock()
+	defer configPathMu.Unlock()
+	if keyConfigPaths == nil {
+		keyConfigPaths = make(map[string]string)
+	}
+	keyConfigPaths[strings.ToLower(key)] = path
+}
+
+// ConfigPathForKey returns the config file recorded for key via
+// SetConfigPathForKey, falling back to the process-wide path set with
+// SetConfigPath. It is safe for concurrent use.
+func ConfigPathForKey(key string) string {
+	configPathMu.RLock()
+	defer configPathMu.RUnlock()
+	if p, ok := keyConfigPaths[strings.ToLower(key)]; ok {
+		return p
+	}
 	return configPath
 }
 

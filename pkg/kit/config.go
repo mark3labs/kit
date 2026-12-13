@@ -211,12 +211,15 @@ func initConfig(v *viper.Viper, configFile string, debug, bare, createDefault bo
 // supports are not probed here.
 var configExts = []string{"json", "yaml", "yml"}
 
-// findConfigFile returns the path of the first existing .kit.{json,yaml,yml}
-// file in dir, or "" when the directory holds none.
+// findConfigFile returns the absolute path of the first existing
+// .kit.{json,yaml,yml} file in dir, or "" when the directory holds none.
 func findConfigFile(dir string) string {
 	for _, ext := range configExts {
 		p := filepath.Join(dir, ".kit."+ext)
 		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			if abs, err := filepath.Abs(p); err == nil {
+				return abs
+			}
 			return p
 		}
 	}
@@ -263,8 +266,19 @@ func mergeConfigFiles(v *viper.Viper, base, overlay string) error {
 		return fmt.Errorf("error merging config files: %w", err)
 	}
 
-	// Relative paths in values resolve against the winning file's directory.
+	// Record the base directory per top-level key: a value inherited from
+	// the home file keeps resolving relative paths against the home
+	// directory, while a project value resolves against the project
+	// directory. SetConfigPath(overlay) is the fallback for keys with no
+	// recorded file and resets stale per-key entries.
 	config.SetConfigPath(overlay)
+	for k := range baseMap {
+		config.SetConfigPathForKey(k, base)
+	}
+	for k := range overlayMap {
+		config.SetConfigPathForKey(k, overlay)
+	}
+
 	v.SetConfigType("yaml")
 	if err := v.ReadConfig(bytes.NewReader(data)); err != nil {
 		return fmt.Errorf("error merging config files: %w", err)

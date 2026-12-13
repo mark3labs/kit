@@ -3,10 +3,35 @@ package kit
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/mark3labs/kit/internal/config"
 
 	"github.com/spf13/viper"
 )
+
+// clearKitEnv removes ambient KIT_* environment variables for the duration
+// of a test and restores them at cleanup. initConfig enables viper's
+// AutomaticEnv, so an ambient override (e.g. KIT_MODEL from the developer's
+// shell) would win over the test fixtures and break assertions.
+func clearKitEnv(t *testing.T) {
+	t.Helper()
+	for _, kv := range os.Environ() {
+		name, value, ok := strings.Cut(kv, "=")
+		if !ok || !strings.HasPrefix(name, "KIT_") {
+			continue
+		}
+		t.Cleanup(func() {
+			if err := os.Setenv(name, value); err != nil {
+				t.Errorf("restore %s: %v", name, err)
+			}
+		})
+		if err := os.Unsetenv(name); err != nil {
+			t.Fatalf("unset %s: %v", name, err)
+		}
+	}
+}
 
 // writeConfigFile writes content to dir/.kit.yml and returns the path.
 func writeConfigFile(t *testing.T, dir, content string) string {
@@ -39,6 +64,7 @@ func TestInitConfig_MergesLocalAndGlobalCustomModels(t *testing.T) {
 	proj := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Chdir(proj)
+	clearKitEnv(t)
 
 	writeConfigFile(t, home, `
 customModels:
@@ -131,6 +157,7 @@ func TestInitConfig_ProjectScalarWins(t *testing.T) {
 	proj := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Chdir(proj)
+	clearKitEnv(t)
 
 	writeConfigFile(t, home, "model: home/model\nmax-steps: 5\n")
 	writeConfigFile(t, proj, "model: project/model\n")
@@ -151,6 +178,7 @@ func TestInitConfig_ListsReplaceNotMerge(t *testing.T) {
 	proj := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Chdir(proj)
+	clearKitEnv(t)
 
 	writeConfigFile(t, home, "stop-sequences: [\"a\", \"b\", \"c\"]\n")
 	writeConfigFile(t, proj, "stop-sequences: [\"z\"]\n")
@@ -170,6 +198,7 @@ func TestInitConfig_SingleFileUnchanged(t *testing.T) {
 		proj := t.TempDir()
 		t.Setenv("HOME", home)
 		t.Chdir(proj)
+		clearKitEnv(t)
 
 		writeConfigFile(t, home, "model: home/model\n")
 		v := initConfigIsolated(t)
@@ -183,6 +212,7 @@ func TestInitConfig_SingleFileUnchanged(t *testing.T) {
 		proj := t.TempDir()
 		t.Setenv("HOME", home)
 		t.Chdir(proj)
+		clearKitEnv(t)
 
 		writeConfigFile(t, proj, "model: project/model\n")
 		v := initConfigIsolated(t)
@@ -204,6 +234,7 @@ func TestInitConfig_BareSkipsProjectFile(t *testing.T) {
 	writeConfigFile(t, proj, "model: project/model\n")
 
 	v := viper.New()
+	clearKitEnv(t)
 	if err := initConfig(v, "", false, true /* bare */, false); err != nil {
 		t.Fatalf("initConfig: %v", err)
 	}
@@ -224,6 +255,7 @@ func TestInitConfig_ExplicitFileNoMerge(t *testing.T) {
 	explicit := writeConfigFile(t, proj, "model: explicit/model\n")
 
 	v := viper.New()
+	clearKitEnv(t)
 	if err := initConfig(v, explicit, false, false, false); err != nil {
 		t.Fatalf("initConfig: %v", err)
 	}
@@ -239,6 +271,9 @@ func TestInitConfig_EnvOverridesMergedConfig(t *testing.T) {
 	proj := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Chdir(proj)
+	// Clear ambient KIT_* vars BEFORE setting the intentional override; the
+	// shared setup in initConfigIsolated clears, which would wipe it.
+	clearKitEnv(t)
 	t.Setenv("KIT_MODEL", "env/model")
 
 	writeConfigFile(t, home, "model: home/model\n")
@@ -260,6 +295,9 @@ func TestInitConfig_EnvSubstitutionInBothFiles(t *testing.T) {
 	proj := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Chdir(proj)
+	// Clear ambient KIT_* vars BEFORE setting the fixture vars; the shared
+	// setup in initConfigIsolated clears, which would wipe a value set earlier.
+	clearKitEnv(t)
 	t.Setenv("KIT_TEST_HOME_VAR", "from-home")
 	t.Setenv("KIT_TEST_PROJECT_VAR", "from-project")
 
@@ -281,6 +319,7 @@ func TestInitConfig_RunFromHomeDirectory(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Chdir(home)
+	clearKitEnv(t)
 
 	writeConfigFile(t, home, "model: home/model\nmax-steps: 3\n")
 	v := initConfigIsolated(t)
@@ -289,6 +328,50 @@ func TestInitConfig_RunFromHomeDirectory(t *testing.T) {
 	}
 	if got := v.GetInt("max-steps"); got != 3 {
 		t.Errorf("max-steps = %d; want 3", got)
+	}
+}
+
+// TestInitConfig_RelativePathBasePerKey checks that after a merge, a value
+// keeps the base directory of the file that set it: a theme inherited from
+// the home file must resolve relative paths against the home directory, not
+// the project directory (FilepathOr uses ConfigPathForKey).
+func TestInitConfig_RelativePathBasePerKey(t *testing.T) {
+	home := t.TempDir()
+	proj := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Chdir(proj)
+	clearKitEnv(t)
+
+	homePath := writeConfigFile(t, home, "theme: ./themes/dark.yml\n")
+	projPath := writeConfigFile(t, proj, "model: project/model\n")
+
+	v := viper.New()
+	if err := initConfig(v, "", false, false, false); err != nil {
+		t.Fatalf("initConfig: %v", err)
+	}
+
+	// theme comes from the home file: its base must stay the home file.
+	if got := config.ConfigPathForKey("theme"); got != homePath {
+		t.Errorf("ConfigPathForKey(theme) = %q; want %q", got, homePath)
+	}
+	// model comes from the project file: its base is the project file.
+	if got := config.ConfigPathForKey("model"); got != projPath {
+		t.Errorf("ConfigPathForKey(model) = %q; want %q", got, projPath)
+	}
+	// A key neither file sets falls back to the process-wide path.
+	if got := config.ConfigPathForKey("unset-key"); got != projPath {
+		t.Errorf("ConfigPathForKey(unset-key) = %q; want fallback %q", got, projPath)
+	}
+
+	// When the project file sets theme itself, its base moves to the
+	// project file.
+	projPath2 := writeConfigFile(t, proj, "theme: ./theme-light.yml\n")
+	v2 := viper.New()
+	if err := initConfig(v2, "", false, false, false); err != nil {
+		t.Fatalf("initConfig: %v", err)
+	}
+	if got := config.ConfigPathForKey("theme"); got != projPath2 {
+		t.Errorf("ConfigPathForKey(theme) = %q; want %q", got, projPath2)
 	}
 }
 
