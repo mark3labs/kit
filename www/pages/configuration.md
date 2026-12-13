@@ -13,6 +13,8 @@ Kit looks for configuration in the following locations, in order of priority:
 3. `./.kit.yml` / `./.kit.yaml` / `./.kit.json` (project-local)
 4. `~/.kit.yml` / `~/.kit.yaml` / `~/.kit.json` (global)
 
+When both a project-local and a global config file exist, Kit loads and merges both. Keys resolve per key: the project-local file wins. Map keys such as `customModels` and `mcpServers` combine, so a model defined globally stays visible in a project that has its own config file. Lists and scalar values are replaced whole, not merged.
+
 ## Basic configuration
 
 Create `~/.kit.yml`:
