@@ -294,3 +294,37 @@ func TestLookupModelFold_CustomModelCaseInsensitive(t *testing.T) {
 		t.Error("unknown provider must not resolve")
 	}
 }
+
+// TestLookupModelFold_BareKeyWins covers the ambiguity case: when
+// customModels holds both "qwen" and "custom/qwen", the fallback must
+// resolve the same entry the exact lookup would pick (the bare key), on
+// every call — not whichever map iteration reaches first.
+func TestLookupModelFold_BareKeyWins(t *testing.T) {
+	bare := ModelInfo{ID: "qwen", BaseURL: "http://bare:1/v1"}
+	prefixed := ModelInfo{ID: "custom/qwen", BaseURL: "http://prefixed:1/v1"}
+	if bare.BaseURL == prefixed.BaseURL {
+		t.Fatal("test fixture needs distinct base URLs")
+	}
+	r := &ModelsRegistry{
+		providers: map[string]ProviderInfo{
+			"custom": {
+				ID: "custom",
+				Models: map[string]ModelInfo{
+					"qwen":        bare,
+					"custom/qwen": prefixed,
+				},
+			},
+		},
+	}
+
+	// The exact lookup resolves the bare key; the fold must agree.
+	if got := r.LookupModel("custom", "qwen"); got == nil || got.BaseURL != bare.BaseURL {
+		t.Fatalf("exact lookup = %+v, want the bare entry", got)
+	}
+	for i := range 20 {
+		got := r.lookupModelFold("custom", "Qwen")
+		if got == nil || got.BaseURL != bare.BaseURL {
+			t.Fatalf("iteration %d: fold lookup = %+v, want the bare entry every time", i, got)
+		}
+	}
+}

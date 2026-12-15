@@ -650,18 +650,25 @@ func (r *ModelsRegistry) LookupModel(provider, modelID string) *ModelInfo {
 // LookupModel misses: config keys are lowercased by Viper, while saved or
 // typed model strings can differ in case (e.g. a saved "custom/Local-Qwen"
 // preference for a "local-qwen" customModels entry). Callers must try
-// LookupModel first; catalog IDs are canonical, so the scan only ever runs
-// for names that would otherwise be unknown.
+// LookupModel first and prefer the entry it returns; catalog IDs are
+// canonical, so the scan only ever runs for names that would otherwise be
+// unknown.
 func (r *ModelsRegistry) lookupModelFold(provider, modelID string) *ModelInfo {
 	provider = catalogProviderID(provider)
 	providerInfo, exists := r.providers[provider]
 	if !exists {
 		return nil
 	}
-	for id, info := range providerInfo.Models {
-		if strings.EqualFold(id, modelID) || strings.EqualFold(id, provider+"/"+modelID) {
-			found := info
-			return &found
+	// Match LookupModel's key priority: the bare key first, then the
+	// provider-prefixed aggregator key. Two passes keep the result
+	// deterministic when both forms exist (e.g. "qwen" and "custom/qwen" in
+	// customModels): the same entry the exact lookup would pick wins.
+	for _, want := range []string{modelID, provider + "/" + modelID} {
+		for id, info := range providerInfo.Models {
+			if strings.EqualFold(id, want) {
+				found := info
+				return &found
+			}
 		}
 	}
 	return nil
