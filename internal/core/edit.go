@@ -121,9 +121,10 @@ func executeEditFS(ctx context.Context, call fantasy.ToolCall, workDir string, f
 		return fantasy.NewTextErrorResponse(fmt.Sprintf("failed to write file: %v", err)), nil
 	}
 
-	// Generate diff
+	// Generate diff. Both sides use LF, so it shows only the edited lines.
 	normalizedContent := strings.ReplaceAll(content, "\r\n", "\n")
-	diff := generateDiff(absPath, normalizedContent, newContent)
+	normalizedNew := strings.ReplaceAll(newContent, "\r\n", "\n")
+	diff := generateDiff(absPath, normalizedContent, normalizedNew)
 
 	// Build response with fuzzy match indication
 	fuzzyCount := 0
@@ -176,6 +177,8 @@ func normalizeEditInput(args editArgs) ([]replacement, error) {
 
 // applyEdits applies multiple replacements to the content.
 // All matches are against the original content (non-incremental).
+// Matching ignores the difference between CRLF and LF. The replacements go into
+// the original content, so the bytes outside the matches do not change.
 // Returns the new content, the applied matches, and any error.
 func applyEdits(content string, edits []replacement) (string, []matchedReplacement, error) {
 	normalizedContent := strings.ReplaceAll(content, "\r\n", "\n")
@@ -204,12 +207,39 @@ func applyEdits(content string, edits []replacement) (string, []matchedReplaceme
 	}
 
 	// Apply edits in reverse order (end to start) to maintain stable offsets
-	result := normalizedContent
+	eol := lineEnding(content)
+	result := content
 	for _, m := range slices.Backward(matched) {
-		result = result[:m.start] + m.newText + result[m.end:]
+		start, end := originalOffset(content, m.start), originalOffset(content, m.end)
+		result = result[:start] + strings.ReplaceAll(m.newText, "\n", eol) + result[end:]
 	}
 
 	return result, matched, nil
+}
+
+// lineEnding returns the line ending that most lines of content use. It returns
+// LF if CRLF and LF are equally frequent, or if content has no line ending.
+func lineEnding(content string) string {
+	crlf := strings.Count(content, "\r\n")
+	if lf := strings.Count(content, "\n") - crlf; crlf > lf {
+		return "\r\n"
+	}
+	return "\n"
+}
+
+// originalOffset converts a byte offset in the normalized copy of content, where
+// each CRLF is one LF, to the byte offset in content. The offset of an LF that
+// was a CRLF becomes the offset of its CR, so a CRLF is never split.
+func originalOffset(content string, offset int) int {
+	pos := 0
+	for {
+		i := strings.Index(content[pos:], "\r\n")
+		if i < 0 || offset <= i {
+			return pos + offset
+		}
+		pos += i + len("\r\n")
+		offset -= i + len("\n")
+	}
 }
 
 // findMatch finds a unique match for the edit in the content.
