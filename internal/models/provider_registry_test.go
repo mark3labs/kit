@@ -256,3 +256,41 @@ func TestValidateModelString_AcceptsRegisteredProvider(t *testing.T) {
 		t.Errorf("registered provider must be accepted: %v", err)
 	}
 }
+
+// TestLookupModelFold_CustomModelCaseInsensitive covers the restart path for
+// a saved "custom/<Name>" preference whose customModels config key was
+// lowercased by Viper: the exact LookupModel misses, and the case-insensitive
+// fallback must still resolve the entry's baseUrl (createCustomProvider
+// otherwise fails with "requires --provider-url or a baseUrl in the model
+// config").
+func TestLookupModelFold_CustomModelCaseInsensitive(t *testing.T) {
+	r := &ModelsRegistry{
+		providers: map[string]ProviderInfo{
+			"custom": {
+				ID: "custom",
+				Models: map[string]ModelInfo{
+					"local-qwen": {ID: "local-qwen", BaseURL: "http://localhost:8080/v1"},
+				},
+			},
+		},
+	}
+
+	// Exact match: the normal lookup already resolves it.
+	if got := r.LookupModel("custom", "local-qwen"); got == nil || got.BaseURL == "" {
+		t.Fatal("exact lookup must resolve the entry")
+	}
+
+	// Mixed case: the fallback resolves the lowercased config key.
+	got := r.lookupModelFold("custom", "Local-Qwen")
+	if got == nil || got.BaseURL != "http://localhost:8080/v1" {
+		t.Fatalf("fold lookup = %+v, want the entry with its baseUrl", got)
+	}
+
+	// Unknown names still miss, so callers keep their defaults.
+	if r.lookupModelFold("custom", "missing") != nil {
+		t.Error("unknown model must not resolve")
+	}
+	if r.lookupModelFold("nosuchprovider", "local-qwen") != nil {
+		t.Error("unknown provider must not resolve")
+	}
+}

@@ -2256,6 +2256,13 @@ func createCustomProvider(ctx context.Context, config *ProviderConfig, modelName
 	// Resolve base URL: per-model override > global provider-url flag/config
 	registry := GetGlobalRegistry()
 	modelInfo := registry.LookupModel("custom", modelName)
+	if modelInfo == nil {
+		// Viper lowercases config keys, so a saved or typed mixed-case name
+		// (e.g. "custom/Local-Qwen" for a "local-qwen" customModels entry)
+		// misses the exact lookup. Fall back to a case-insensitive scan so
+		// the entry's baseUrl, apiKey and apiModelName still resolve.
+		modelInfo = registry.lookupModelFold("custom", modelName)
+	}
 
 	baseURL := config.ProviderURL
 	if modelInfo != nil && modelInfo.BaseURL != "" {

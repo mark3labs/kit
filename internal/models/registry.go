@@ -645,6 +645,28 @@ func (r *ModelsRegistry) LookupModel(provider, modelID string) *ModelInfo {
 	return &modelInfo
 }
 
+// lookupModelFold returns the model whose ID matches case-insensitively,
+// scanning the provider's model map. It is a fallback for when the exact
+// LookupModel misses: config keys are lowercased by Viper, while saved or
+// typed model strings can differ in case (e.g. a saved "custom/Local-Qwen"
+// preference for a "local-qwen" customModels entry). Callers must try
+// LookupModel first; catalog IDs are canonical, so the scan only ever runs
+// for names that would otherwise be unknown.
+func (r *ModelsRegistry) lookupModelFold(provider, modelID string) *ModelInfo {
+	provider = catalogProviderID(provider)
+	providerInfo, exists := r.providers[provider]
+	if !exists {
+		return nil
+	}
+	for id, info := range providerInfo.Models {
+		if strings.EqualFold(id, modelID) || strings.EqualFold(id, provider+"/"+modelID) {
+			found := info
+			return &found
+		}
+	}
+	return nil
+}
+
 // LookupDecisionModel returns the catalog entry of a decision model, or nil
 // when the provider or model is unknown. Decision models are not returned by
 // LookupModel.

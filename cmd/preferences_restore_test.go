@@ -9,12 +9,22 @@ import (
 )
 
 // writeModelPreference writes a model preference into the per-test
-// preferences file under XDG_CONFIG_HOME.
+// preferences file, at the exact path the production preferencesPath reads.
+// The directory is derived from os.UserConfigDir() after redirecting the
+// environment: Linux honours XDG_CONFIG_HOME, while macOS ignores it and
+// resolves $HOME/Library/Application Support, so HOME is redirected too.
+// Without this the fixture would miss the read path on macOS, and a
+// developer's real preferences.yml could drive the result.
 func writeModelPreference(t *testing.T, model string) {
 	t.Helper()
 	dir := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", dir)
-	kitDir := filepath.Join(dir, "kit")
+	t.Setenv("HOME", dir)
+	cfgDir, err := os.UserConfigDir()
+	if err != nil {
+		t.Fatalf("user config dir: %v", err)
+	}
+	kitDir := filepath.Join(cfgDir, "kit")
 	if err := os.MkdirAll(kitDir, 0o755); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
