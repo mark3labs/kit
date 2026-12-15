@@ -146,3 +146,29 @@ func TestRightSizeMaxTokens_ZeroOutputLimit(t *testing.T) {
 		t.Errorf("expected MaxTokens unchanged with zero output limit, got %d", config.MaxTokens)
 	}
 }
+
+// TestRightSizeMaxTokens_RespectsModelLevelMaxTokens covers the
+// "no per-model override already bumped MaxTokens" clause of the contract:
+// a model-level maxTokens (customModels params or modelSettings, applied by
+// ApplyModelSettings) is an explicit choice and right-sizing must not replace
+// it with the catalog ceiling.
+func TestRightSizeMaxTokens_RespectsModelLevelMaxTokens(t *testing.T) {
+	cleanup := bindMaxTokensFlag(t, nil)
+	defer cleanup()
+
+	maxTokens := 512
+	config := &ProviderConfig{ModelString: "custom/local-qwen", MaxTokens: 512}
+	modelInfo := &ModelInfo{
+		ID:    "local-qwen",
+		Limit: Limit{Context: 262144, Output: 32768},
+		Params: &GenerationParams{
+			MaxTokens: &maxTokens,
+		},
+	}
+
+	rightSizeMaxTokens(config, modelInfo)
+
+	if config.MaxTokens != 512 {
+		t.Errorf("expected model-level maxTokens preserved (512), got %d", config.MaxTokens)
+	}
+}

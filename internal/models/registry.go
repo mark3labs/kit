@@ -674,6 +674,23 @@ func (r *ModelsRegistry) lookupModelFold(provider, modelID string) *ModelInfo {
 	return nil
 }
 
+// lookupModelThinking resolves catalog metadata for the thinking-level
+// helpers: the exact LookupModel first, then the case-insensitive fallback
+// for the custom provider, whose config keys are lowercased by Viper. Without
+// it a saved "custom/Qwen" would be validated against absent metadata (every
+// level accepted) while "custom/qwen" validates strictly against the same
+// entry.
+func lookupModelThinking(provider, modelName string) *ModelInfo {
+	r := GetGlobalRegistry()
+	if info := r.LookupModel(provider, modelName); info != nil {
+		return info
+	}
+	if catalogProviderID(provider) == "custom" {
+		return r.lookupModelFold("custom", modelName)
+	}
+	return nil
+}
+
 // LookupDecisionModel returns the catalog entry of a decision model, or nil
 // when the provider or model is unknown. Decision models are not returned by
 // LookupModel.

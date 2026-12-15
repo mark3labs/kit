@@ -328,3 +328,42 @@ func TestLookupModelFold_BareKeyWins(t *testing.T) {
 		}
 	}
 }
+
+// TestThinkingLevel_CustomMixedCase covers the restart path for a saved
+// "custom/Qwen" preference whose customModels key was lowercased by Viper:
+// the thinking-level helpers must validate against the same entry as
+// "custom/qwen", not fall through to the permissive "unknown model"
+// behaviour that would accept levels the entry does not publish.
+func TestThinkingLevel_CustomMixedCase(t *testing.T) {
+	fixture := &ModelsRegistry{
+		providers: map[string]ProviderInfo{
+			"custom": {
+				ID: "custom",
+				Models: map[string]ModelInfo{
+					"qwen": {
+						ID:                "qwen",
+						Reasoning:         true,
+						ReasoningLevels:   []string{"low"},
+						ReasoningIsGraded: true,
+					},
+				},
+			},
+		},
+	}
+	old := GetGlobalRegistry()
+	globalRegistry.Store(fixture)
+	t.Cleanup(func() { globalRegistry.Store(old) })
+
+	if !IsValidThinkingLevelForModel(ThinkingLow, "custom", "Qwen") {
+		t.Error("low must be accepted for custom/Qwen")
+	}
+	if IsValidThinkingLevelForModel(ThinkingHigh, "custom", "Qwen") {
+		t.Error("high must be rejected for custom/Qwen (published levels: low)")
+	}
+	if got := SupportedThinkingLevels("custom", "Qwen"); !slices.Equal(got, []ThinkingLevel{ThinkingOff, ThinkingLow}) {
+		t.Errorf("SupportedThinkingLevels = %v, want [off low]", got)
+	}
+	if got := SuggestThinkingLevelFallback(ThinkingHigh, "custom", "Qwen"); got != ThinkingLow {
+		t.Errorf("SuggestThinkingLevelFallback(high) = %v, want low", got)
+	}
+}

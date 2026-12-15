@@ -1213,6 +1213,13 @@ func rightSizeMaxTokens(config *ProviderConfig, modelInfo *ModelInfo) {
 	if isExplicitlySet(config.ConfigStore, "max-tokens") {
 		return
 	}
+	// The "no per-model override already bumped MaxTokens" clause above:
+	// a model-level maxTokens (modelSettings or customModels params, applied
+	// by ApplyModelSettings just before this call) is an explicit choice for
+	// the model. Right-sizing must not replace it with the catalog ceiling.
+	if params := modelLevelParams(config, modelInfo); params != nil && params.MaxTokens != nil {
+		return
+	}
 	target := min(modelInfo.Limit.Output, defaultRightSizeCap)
 	if config.MaxTokens < target {
 		config.MaxTokens = target
@@ -1303,7 +1310,7 @@ func isAnthropicBudgetProvider(provider string) bool {
 // every model honours.
 func SupportedThinkingLevels(provider, modelName string) []ThinkingLevel {
 	all := ThinkingLevels()
-	info := GetGlobalRegistry().LookupModel(provider, modelName)
+	info := lookupModelThinking(provider, modelName)
 	if info == nil || !info.ReasoningIsGraded {
 		// Classic Anthropic thinking has numeric budgets, not arbitrary
 		// named efforts. Keep its existing finite controls.
@@ -1345,7 +1352,7 @@ func IsValidThinkingLevelForModel(level ThinkingLevel, provider, modelName strin
 	}
 
 	if provider != "" {
-		info := GetGlobalRegistry().LookupModel(provider, modelName)
+		info := lookupModelThinking(provider, modelName)
 		if info == nil {
 			return true
 		}
