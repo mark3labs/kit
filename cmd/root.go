@@ -1027,12 +1027,18 @@ func validateModeFlags() error {
 // takes precedence. Precedence: CLI flag > config file > saved preference >
 // built-in default. This mirrors how themes are persisted.
 func restorePersistedPreferences() {
-	// Skip custom/* models unless --provider-url is also provided, since the
-	// custom provider requires a URL that was only valid for the previous session.
+	// Skip custom/* models unless the endpoint survives the restart: either
+	// --provider-url is set, or the model is defined in the `customModels`
+	// config section, which carries its own baseUrl and works in any session.
+	// An ad-hoc custom model (e.g. from `kit --provider-url ...`) had its URL
+	// only in the previous session, so restoring it would land on a dead
+	// provider and open the model selector at startup.
 	if !modelFlagChanged && !viper.InConfig("model") {
 		if pref := ui.LoadModelPreference(); pref != "" {
-			if strings.HasPrefix(pref, "custom/") && viper.GetString("provider-url") == "" {
-				// Don't restore custom models without a provider URL
+			if strings.HasPrefix(pref, "custom/") &&
+				viper.GetString("provider-url") == "" &&
+				!customModelHasBaseURL(strings.TrimPrefix(pref, "custom/")) {
+				// Don't restore custom models without a URL or config baseUrl
 			} else {
 				viper.Set("model", pref)
 			}
@@ -1046,6 +1052,35 @@ func restorePersistedPreferences() {
 			viper.Set("internal-thinking-level-inherited", true)
 		}
 	}
+}
+
+// customModelHasBaseURL reports whether the named model is defined in the
+// `customModels` config section with a non-empty baseUrl. Such models keep
+// working across restarts without --provider-url, because the config
+// supplies the endpoint (createCustomProvider prefers the model's baseUrl
+// over the flag).
+func customModelHasBaseURL(name string) bool {
+	if name == "" {
+		return false
+	}
+	for id, val := range viper.GetStringMap("customModels") {
+		if !strings.EqualFold(id, name) {
+			continue
+		}
+		entry, ok := val.(map[string]any)
+		if !ok {
+			return false
+		}
+		// Viper lowercases config keys; compare case-insensitively.
+		for k, v := range entry {
+			if strings.EqualFold(k, "baseUrl") {
+				if s, _ := v.(string); s != "" {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // applyProviderURLRouting rewrites the model in viper when --provider-url

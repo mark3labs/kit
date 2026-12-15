@@ -256,3 +256,114 @@ func TestValidateModelString_AcceptsRegisteredProvider(t *testing.T) {
 		t.Errorf("registered provider must be accepted: %v", err)
 	}
 }
+
+// TestLookupModelFold_CustomModelCaseInsensitive covers the restart path for
+// a saved "custom/<Name>" preference whose customModels config key was
+// lowercased by Viper: the exact LookupModel misses, and the case-insensitive
+// fallback must still resolve the entry's baseUrl (createCustomProvider
+// otherwise fails with "requires --provider-url or a baseUrl in the model
+// config").
+func TestLookupModelFold_CustomModelCaseInsensitive(t *testing.T) {
+	r := &ModelsRegistry{
+		providers: map[string]ProviderInfo{
+			"custom": {
+				ID: "custom",
+				Models: map[string]ModelInfo{
+					"local-qwen": {ID: "local-qwen", BaseURL: "http://localhost:8080/v1"},
+				},
+			},
+		},
+	}
+
+	// Exact match: the normal lookup already resolves it.
+	if got := r.LookupModel("custom", "local-qwen"); got == nil || got.BaseURL == "" {
+		t.Fatal("exact lookup must resolve the entry")
+	}
+
+	// Mixed case: the fallback resolves the lowercased config key.
+	got := r.lookupModelFold("custom", "Local-Qwen")
+	if got == nil || got.BaseURL != "http://localhost:8080/v1" {
+		t.Fatalf("fold lookup = %+v, want the entry with its baseUrl", got)
+	}
+
+	// Unknown names still miss, so callers keep their defaults.
+	if r.lookupModelFold("custom", "missing") != nil {
+		t.Error("unknown model must not resolve")
+	}
+	if r.lookupModelFold("nosuchprovider", "local-qwen") != nil {
+		t.Error("unknown provider must not resolve")
+	}
+}
+
+// TestLookupModelFold_BareKeyWins covers the ambiguity case: when
+// customModels holds both "qwen" and "custom/qwen", the fallback must
+// resolve the same entry the exact lookup would pick (the bare key), on
+// every call — not whichever map iteration reaches first.
+func TestLookupModelFold_BareKeyWins(t *testing.T) {
+	bare := ModelInfo{ID: "qwen", BaseURL: "http://bare:1/v1"}
+	prefixed := ModelInfo{ID: "custom/qwen", BaseURL: "http://prefixed:1/v1"}
+	if bare.BaseURL == prefixed.BaseURL {
+		t.Fatal("test fixture needs distinct base URLs")
+	}
+	r := &ModelsRegistry{
+		providers: map[string]ProviderInfo{
+			"custom": {
+				ID: "custom",
+				Models: map[string]ModelInfo{
+					"qwen":        bare,
+					"custom/qwen": prefixed,
+				},
+			},
+		},
+	}
+
+	// The exact lookup resolves the bare key; the fold must agree.
+	if got := r.LookupModel("custom", "qwen"); got == nil || got.BaseURL != bare.BaseURL {
+		t.Fatalf("exact lookup = %+v, want the bare entry", got)
+	}
+	for i := range 20 {
+		got := r.lookupModelFold("custom", "Qwen")
+		if got == nil || got.BaseURL != bare.BaseURL {
+			t.Fatalf("iteration %d: fold lookup = %+v, want the bare entry every time", i, got)
+		}
+	}
+}
+
+// TestThinkingLevel_CustomMixedCase covers the restart path for a saved
+// "custom/Qwen" preference whose customModels key was lowercased by Viper:
+// the thinking-level helpers must validate against the same entry as
+// "custom/qwen", not fall through to the permissive "unknown model"
+// behaviour that would accept levels the entry does not publish.
+func TestThinkingLevel_CustomMixedCase(t *testing.T) {
+	fixture := &ModelsRegistry{
+		providers: map[string]ProviderInfo{
+			"custom": {
+				ID: "custom",
+				Models: map[string]ModelInfo{
+					"qwen": {
+						ID:                "qwen",
+						Reasoning:         true,
+						ReasoningLevels:   []string{"low"},
+						ReasoningIsGraded: true,
+					},
+				},
+			},
+		},
+	}
+	old := GetGlobalRegistry()
+	globalRegistry.Store(fixture)
+	t.Cleanup(func() { globalRegistry.Store(old) })
+
+	if !IsValidThinkingLevelForModel(ThinkingLow, "custom", "Qwen") {
+		t.Error("low must be accepted for custom/Qwen")
+	}
+	if IsValidThinkingLevelForModel(ThinkingHigh, "custom", "Qwen") {
+		t.Error("high must be rejected for custom/Qwen (published levels: low)")
+	}
+	if got := SupportedThinkingLevels("custom", "Qwen"); !slices.Equal(got, []ThinkingLevel{ThinkingOff, ThinkingLow}) {
+		t.Errorf("SupportedThinkingLevels = %v, want [off low]", got)
+	}
+	if got := SuggestThinkingLevelFallback(ThinkingHigh, "custom", "Qwen"); got != ThinkingLow {
+		t.Errorf("SuggestThinkingLevelFallback(high) = %v, want low", got)
+	}
+}

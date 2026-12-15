@@ -406,6 +406,15 @@ func createProvider(ctx context.Context, config *ProviderConfig) (*ProviderResul
 	// API be the authority except for Copilot, whose non-GPT catalog entries
 	// require unsupported wire protocols.
 	modelInfo := registry.LookupModel(lookupProvider, modelName)
+	if modelInfo == nil && provider == "custom" {
+		// Viper lowercases config keys, so a saved or typed mixed-case name
+		// (e.g. "custom/Local-Qwen" for a "local-qwen" customModels entry)
+		// misses the exact lookup. Resolve the entry once here, with a
+		// case-insensitive fallback, so the per-model settings (params,
+		// limits, system prompt) and the endpoint resolution in
+		// createCustomProvider both see the same entry.
+		modelInfo = registry.lookupModelFold("custom", modelName)
+	}
 	switch {
 	case hasFactory:
 		// The factory is the authority on which models it serves. Database
@@ -520,7 +529,7 @@ func createProvider(ctx context.Context, config *ProviderConfig) (*ProviderResul
 	case "vercel":
 		result, createErr = createVercelProvider(ctx, config, modelName)
 	case "custom":
-		result, createErr = createCustomProvider(ctx, config, modelName)
+		result, createErr = createCustomProvider(ctx, config, modelName, modelInfo)
 	default:
 		result, createErr = autoRouteProvider(ctx, config, provider, modelName, registry)
 	}
@@ -1204,6 +1213,13 @@ func rightSizeMaxTokens(config *ProviderConfig, modelInfo *ModelInfo) {
 	if isExplicitlySet(config.ConfigStore, "max-tokens") {
 		return
 	}
+	// The "no per-model override already bumped MaxTokens" clause above:
+	// a model-level maxTokens (modelSettings or customModels params, applied
+	// by ApplyModelSettings just before this call) is an explicit choice for
+	// the model. Right-sizing must not replace it with the catalog ceiling.
+	if params := modelLevelParams(config, modelInfo); params != nil && params.MaxTokens != nil {
+		return
+	}
 	target := min(modelInfo.Limit.Output, defaultRightSizeCap)
 	if config.MaxTokens < target {
 		config.MaxTokens = target
@@ -1294,7 +1310,7 @@ func isAnthropicBudgetProvider(provider string) bool {
 // every model honours.
 func SupportedThinkingLevels(provider, modelName string) []ThinkingLevel {
 	all := ThinkingLevels()
-	info := GetGlobalRegistry().LookupModel(provider, modelName)
+	info := lookupModelThinking(provider, modelName)
 	if info == nil || !info.ReasoningIsGraded {
 		// Classic Anthropic thinking has numeric budgets, not arbitrary
 		// named efforts. Keep its existing finite controls.
@@ -1336,7 +1352,7 @@ func IsValidThinkingLevelForModel(level ThinkingLevel, provider, modelName strin
 	}
 
 	if provider != "" {
-		info := GetGlobalRegistry().LookupModel(provider, modelName)
+		info := lookupModelThinking(provider, modelName)
 		if info == nil {
 			return true
 		}
@@ -2252,11 +2268,10 @@ func createVercelProvider(ctx context.Context, config *ProviderConfig, modelName
 }
 
 // createCustomProvider resolves endpoint overrides and forwards compatible chat options.
-func createCustomProvider(ctx context.Context, config *ProviderConfig, modelName string) (*ProviderResult, error) {
+// modelInfo is the registry entry resolved by createProvider (exact lookup,
+// then a case-insensitive fallback); it may be nil for an unknown model.
+func createCustomProvider(ctx context.Context, config *ProviderConfig, modelName string, modelInfo *ModelInfo) (*ProviderResult, error) {
 	// Resolve base URL: per-model override > global provider-url flag/config
-	registry := GetGlobalRegistry()
-	modelInfo := registry.LookupModel("custom", modelName)
-
 	baseURL := config.ProviderURL
 	if modelInfo != nil && modelInfo.BaseURL != "" {
 		baseURL = modelInfo.BaseURL
