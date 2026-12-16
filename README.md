@@ -233,8 +233,27 @@ Kit looks for configuration in the following locations (in order of priority):
 
 1. CLI flags
 2. Environment variables (with `KIT_` prefix)
-3. `./.kit.yml` / `./.kit.yaml` / `./.kit.json` (project-local)
-4. `~/.kit.yml` / `~/.kit.yaml` / `~/.kit.json` (global)
+3. `./.kit.json` / `./.kit.yaml` / `./.kit.yml` (project-local)
+4. `$XDG_CONFIG_HOME/kit/kit.json` / `kit.yaml` / `kit.yml` (XDG global)
+5. `~/.kit.json` / `~/.kit.yaml` / `~/.kit.yml` (legacy global)
+
+When `XDG_CONFIG_HOME` is empty or unset, the XDG directory is
+`$HOME/.config/kit`. A nonempty value replaces that fallback on all platforms.
+Within each directory, Kit selects one file: JSON before YAML before YML.
+
+Kit merges all discovered files, including both global files: project settings
+win over XDG settings, which win over legacy home settings. Nested maps combine;
+lists and scalars replace. A same-named MCP server replaces the lower-priority
+server definition whole, so fields from different definitions do not mix.
+Relative config paths use the directory of the file that defined the top-level key.
+
+`--config` (SDK: `WithConfigFile`) loads only the named file, without discovery or
+template creation. `--bare` skips project config but loads both global sources.
+SDK `SkipConfig` / `Isolated` skips all config files; `KIT_*` overrides still apply.
+
+You can create the XDG file yourself. Kit does not create or migrate it. On first
+CLI use, Kit creates a commented `~/.kit.yml` template only when neither global
+source exists. SDK initialization never creates a global config file.
 
 ### Basic Configuration
 

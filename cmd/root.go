@@ -403,7 +403,7 @@ func init() {
 	}
 
 	rootCmd.PersistentFlags().
-		StringVar(&configFile, "config", "", "config file (default is $HOME/.kit.yml)")
+		StringVar(&configFile, "config", "", "config file (loads only this file; default merges home, XDG and project config)")
 	rootCmd.PersistentFlags().
 		StringVar(&systemPromptFile, "system-prompt", "", "system prompt text or path to text file")
 
