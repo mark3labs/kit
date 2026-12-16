@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -97,6 +98,10 @@ type Kit struct {
 	compactionOpts *CompactionOptions
 	contextFiles   []*ContextFile
 	skills         []*skills.Skill
+	remoteSkills   []*Skill
+	remoteDisabled map[string]bool
+	remoteActive   map[string]string
+	noRemoteSkills bool
 	namedAgents    []*AgentDefinition // named agent definitions discovered at construction
 	extRunner      *extensions.Runner
 	bufferedLogger *tools.BufferedDebugLogger
@@ -526,7 +531,12 @@ type MCPServerStatus struct {
 //	    Environment: map[string]string{"GITHUB_TOKEN": os.Getenv("GITHUB_TOKEN")},
 //	})
 func (m *Kit) AddMCPServer(ctx context.Context, name string, cfg MCPServerConfig) (int, error) {
-	return m.agent.AddMCPServer(ctx, name, cfg)
+	cfg.DisableSkills = cfg.DisableSkills || m.noRemoteSkills
+	count, err := m.agent.AddMCPServer(ctx, name, cfg)
+	if err == nil {
+		m.refreshRemoteSkills()
+	}
+	return count, err
 }
 
 // AddInProcessMCPServer connects an in-process mcp-go server and makes its
@@ -561,7 +571,7 @@ func (m *Kit) AddInProcessMCPServer(ctx context.Context, name string, srv *MCPSe
 		Type:            "inprocess",
 		InProcessServer: srv,
 	}
-	return m.agent.AddMCPServer(ctx, name, cfg)
+	return m.AddMCPServer(ctx, name, cfg)
 }
 
 // RemoveMCPServer disconnects an MCP server and removes all its tools from
@@ -577,7 +587,11 @@ func (m *Kit) AddInProcessMCPServer(ctx context.Context, name string, srv *MCPSe
 // Returns an error if the named server is not currently loaded, including
 // after automatic cleanup of a failed add.
 func (m *Kit) RemoveMCPServer(name string) error {
-	return m.agent.RemoveMCPServer(name)
+	if err := m.agent.RemoveMCPServer(name); err != nil {
+		return err
+	}
+	m.refreshRemoteSkills()
+	return nil
 }
 
 // ListMCPServers returns the status of all currently loaded MCP servers,
@@ -1078,7 +1092,7 @@ func (m *Kit) composeSystemPrompt(basePrompt string) string {
 
 	m.runtimeMu.RLock()
 	contextFiles := append([]*ContextFile(nil), m.contextFiles...)
-	loadedSkills := append([]*skills.Skill(nil), m.skills...)
+	loadedSkills := m.catalogueLocked()
 	m.runtimeMu.RUnlock()
 
 	// Inject AGENTS.md content as project context.
@@ -1936,11 +1950,24 @@ func New(ctx context.Context, opts *Options) (*Kit, error) {
 
 	// skillToolKit is assigned once the Kit exists (below) so the
 	// activate_skill provider resolves skills mutated after construction.
-	var skillToolKit *Kit
-	extraTools := withSkillTool(opts.ExtraTools, rc.loadedSkills, func() *Kit { return skillToolKit }, opts.AlwaysOfferSkillActivation)
+	var skillToolKit atomic.Pointer[Kit]
+	noSkills := opts.NoSkills || v.GetBool("no-skills")
+	if noSkills {
+		mcpConfig = withoutRemoteSkills(mcpConfig)
+	}
+	extraTools := withSkillTool(opts.ExtraTools, rc.loadedSkills, skillToolKit.Load, opts.AlwaysOfferSkillActivation, !noSkills)
 
 	setupOpts := buildAgentSetupOptions(v, opts, rc, mcpConfig, extraTools, hooks)
 
+	onLoaded := setupOpts.OnMCPServerLoaded
+	setupOpts.OnMCPServerLoaded = func(name string, count int, err error) {
+		if k := skillToolKit.Load(); k != nil && err == nil {
+			k.refreshRemoteSkills()
+		}
+		if onLoaded != nil {
+			onLoaded(name, count, err)
+		}
+	}
 	// Create agent using shared setup with the hook tool wrapper.
 	agentResult, err := kitsetup.SetupAgent(ctx, setupOpts)
 	if err != nil {
@@ -2015,7 +2042,17 @@ func New(ctx context.Context, opts *Options) (*Kit, error) {
 	k.recomposeExtraTools()
 
 	// Point the activate_skill provider closure at the live Kit instance.
-	skillToolKit = k
+	k.noRemoteSkills = noSkills
+	disabled := opts.SkillsDisable
+	if len(disabled) == 0 {
+		disabled = v.GetStringSlice("skill-disable")
+	}
+	k.remoteDisabled = make(map[string]bool)
+	for _, name := range disabled {
+		k.remoteDisabled[name] = true
+	}
+	skillToolKit.Store(k)
+	k.refreshRemoteSkills()
 
 	k.initExtensions(agentResult.ExtRunner, rc.cwd)
 
@@ -2042,10 +2079,10 @@ func (m *Kit) GetContextFiles() []*ContextFile {
 func (m *Kit) GetSkills() []*Skill {
 	m.runtimeMu.RLock()
 	defer m.runtimeMu.RUnlock()
-	if len(m.skills) == 0 {
+	if len(m.skills)+len(m.remoteSkills) == 0 {
 		return nil
 	}
-	return skills.CloneAll(m.skills)
+	return skills.CloneAll(m.catalogueLocked())
 }
 
 // ---------------------------------------------------------------------------
@@ -2080,30 +2117,26 @@ func loadContextFiles(cwd string) []*ContextFile {
 //
 // User-explicit activation is not subject to disable-model-invocation or the
 // SkillsDisable list: those only hide a skill from the model-facing catalog.
-func (m *Kit) expandSkillCommand(prompt string) string {
+func (m *Kit) expandSkillCommand(ctx context.Context, prompt string) (string, error) {
 	name, args, ok := ParseSkillCommand(prompt)
 	if !ok {
-		return prompt
+		return prompt, nil
 	}
-
-	// Find the skill by name.
-	var skillPath string
-	m.runtimeMu.RLock()
-	for _, s := range m.skills {
-		if s.Name == name {
-			skillPath = s.Path
-			break
+	if m.agent != nil && !m.noRemoteSkills {
+		if err := m.agent.WaitForDiscovery(ctx); err != nil {
+			return "", err
 		}
 	}
-	m.runtimeMu.RUnlock()
-	if skillPath == "" {
-		return prompt
+	selected := m.findSkill(name)
+	if selected == nil {
+		return prompt, nil
 	}
-
-	// Re-read the file for freshness (user may have edited it since startup).
-	loaded, err := skills.LoadSkill(skillPath)
+	loaded, err := m.resolveSkill(ctx, selected)
 	if err != nil {
-		return prompt
+		if selected.MCPServer == "" {
+			return prompt, nil
+		}
+		return "", fmt.Errorf("activate %s: %w", name, err)
 	}
 
 	var buf strings.Builder
@@ -2112,7 +2145,7 @@ func (m *Kit) expandSkillCommand(prompt string) string {
 		buf.WriteString("\n\n")
 		buf.WriteString(args)
 	}
-	return buf.String()
+	return buf.String(), nil
 }
 
 // ParseSkillCommand splits a user prompt of the form "/<name> [args]" into
@@ -3432,7 +3465,9 @@ func (m *Kit) runTurnLocked(ctx context.Context, promptLabel string, prompt stri
 
 	// Expand /<skill-name> commands — reads the skill file, wraps it in a
 	// <skill_content> block, and appends any trailing user args.
-	if expanded := m.expandSkillCommand(prompt); expanded != prompt {
+	if expanded, err := m.expandSkillCommand(ctx, prompt); err != nil {
+		return nil, err
+	} else if expanded != prompt {
 		prompt = expanded
 		// Replace the last user message in preMessages with the expanded text,
 		// preserving any file parts (e.g. clipboard images).

@@ -147,7 +147,13 @@ func (m *Kit) DiscoverSkillsForExtension() []ExtensionSkill {
 	if len(m.skillCache.skills) == 0 {
 		m.skillCache.skills, _ = skills.LoadSkills(cwd)
 	}
-	return m.convertSkills(m.skillCache.skills)
+	list := m.convertSkills(m.skillCache.skills)
+	for _, s := range m.GetSkills() {
+		if s.IsRemote() {
+			list = append(list, *m.convertSkill(s))
+		}
+	}
+	return list
 }
 
 // LoadSkillForExtension loads a single skill file for extensions.
@@ -171,6 +177,7 @@ func (m *Kit) LoadSkillsFromDirForExtension(dir string) ExtensionSkillLoadResult
 // convertSkill converts internal skill to extension-facing format.
 func (m *Kit) convertSkill(s *skills.Skill) *extensions.Skill {
 	return &extensions.Skill{
+		MCPServer: s.MCPServer, MCPURI: s.MCPURI,
 		Name:                   s.Name,
 		Description:            s.Description,
 		Content:                s.Content,
@@ -425,6 +432,18 @@ func (m *Kit) setSkillModelInvocation(name string, disabled bool) bool {
 			m.skills[i] = s
 			found = true
 			break
+		}
+	}
+	if !found {
+		for i, s := range m.remoteSkills {
+			if s.Name == name {
+				copySkill := skills.Clone(s)
+				copySkill.DisableModelInvocation = disabled
+				m.remoteSkills[i] = copySkill
+				m.remoteDisabled[name] = disabled
+				found = true
+				break
+			}
 		}
 	}
 	m.runtimeMu.Unlock()

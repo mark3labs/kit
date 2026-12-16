@@ -414,7 +414,8 @@ type Agent struct {
 
 	// mcpReady is closed when background MCP tool loading completes (success
 	// or failure). nil when no MCP servers are configured.
-	mcpReady chan struct{}
+	mcpReady   chan struct{}
+	mcpRebuild sync.Once
 	// mcpErr holds any error from background MCP loading.
 	mcpErr error
 
@@ -660,6 +661,19 @@ func (a *Agent) WaitForMCPTools() error {
 	return a.mcpErr
 }
 
+// WaitForDiscovery waits for the initial catalogue, even if some servers failed.
+func (a *Agent) WaitForDiscovery(ctx context.Context) error {
+	if a.mcpReady == nil {
+		return nil
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-a.mcpReady:
+		return nil
+	}
+}
+
 // MCPToolsReady returns true if MCP tool loading has completed (or was never
 // started). This is a non-blocking check useful for UI status display.
 func (a *Agent) MCPToolsReady() bool {
@@ -683,16 +697,15 @@ func (a *Agent) ensureMCPTools() {
 	}
 	<-a.mcpReady
 
-	// If there are MCP tools, rebuild the fantasy agent to include them.
-	if a.toolManager != nil && len(a.toolManager.GetTools()) > 0 {
-		a.promptMu.Lock()
-		a.rebuildFantasyAgent()
-		a.promptMu.Unlock()
-	}
+	// Keep the readiness channel stable for concurrent discovery waiters.
+	a.mcpRebuild.Do(func() {
+		if a.toolManager != nil && len(a.toolManager.GetTools()) > 0 {
+			a.promptMu.Lock()
+			a.rebuildFantasyAgent()
+			a.promptMu.Unlock()
+		}
 
-	// Nil out the channel so future calls are instant no-ops and we
-	// don't rebuild again.
-	a.mcpReady = nil
+	})
 }
 
 // rebuildFantasyAgent reconstructs the fantasy agent with the current full

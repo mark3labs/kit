@@ -77,6 +77,7 @@ type startupSnapshot struct {
 type uiProviders struct {
 	getPromptTemplates   func() []*prompts.PromptTemplate
 	getSkillItems        func() []ui.SkillItem
+	reloadSkills         func() error
 	getExtensionItems    func() []ui.ExtensionItem
 	getToolNames         func() []string
 	getMCPToolCount      func() int
@@ -463,28 +464,22 @@ func contextFilePaths(k *kit.Kit) []string {
 }
 
 // collectSkillItems converts the loaded skills into UI items. The source tag
-// comes from the skill's discovery scope ("project" or "user").
+// identifies the MCP server or local discovery scope.
 func collectSkillItems(k *kit.Kit) []ui.SkillItem {
 	var items []ui.SkillItem
 	for _, s := range k.GetSkills() {
+		source := s.Scope()
+		if s.MCPServer != "" {
+			source = "mcp:" + s.MCPServer
+		}
 		items = append(items, ui.SkillItem{
 			Name:        s.Name,
 			Path:        s.Path,
-			Source:      s.Scope(),
+			Source:      source,
 			Description: s.Description,
 		})
 	}
 	return items
-}
-
-// reloadSkillItems re-discovers skills from disk and returns the refreshed
-// UI items. Used by the TUI when ContentReloadEvent fires.
-func reloadSkillItems(k *kit.Kit) []ui.SkillItem {
-	if err := k.ReloadSkills(); err != nil {
-		charmlog.Warn("failed to reload skills", "err", err)
-		return nil
-	}
-	return collectSkillItems(k)
 }
 
 // mcpPromptsForUI converts kit.MCPPrompt values to the UI-layer type.
@@ -567,7 +562,8 @@ func mcpResourceReaderForUI(k *kit.Kit) ui.MCPResourceReader {
 func buildUIProviders(k *kit.Kit) uiProviders {
 	return uiProviders{
 		getPromptTemplates: func() []*prompts.PromptTemplate { return loadPromptTemplates(true) },
-		getSkillItems:      func() []ui.SkillItem { return reloadSkillItems(k) },
+		getSkillItems:      func() []ui.SkillItem { return collectSkillItems(k) },
+		reloadSkills:       k.ReloadSkills,
 		// getExtensionItems re-collects the loaded extension list, used by the
 		// TUI after an extension hot-reload to refresh the [Extensions] row.
 		getExtensionItems: func() []ui.ExtensionItem {

@@ -2,15 +2,20 @@
 package skilltool
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io/fs"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"charm.land/fantasy"
+
 	"github.com/mark3labs/kit/internal/skills"
 )
 
@@ -28,6 +33,9 @@ type activateSkillTool struct {
 	state           *activationState
 	selected        map[string]*skills.Skill
 	keepEmpty       bool
+	resolve         func(context.Context, *skills.Skill) (*skills.Skill, error)
+	read            func(context.Context, *skills.Skill, string) ([]byte, error)
+	resource        bool
 }
 
 func (t *activateSkillTool) Info() fantasy.ToolInfo                   { return t.info }
@@ -39,12 +47,23 @@ func (t *activateSkillTool) SetProviderOptions(opts fantasy.ProviderOptions) {
 // New retains activation state even when the catalogue is empty. The agent
 // calls Snapshot before wrapping tools for each model request.
 func New(_ []string, provider SkillProvider, keepEmpty ...bool) fantasy.AgentTool {
+	return NewRemote(provider, nil, nil, len(keepEmpty) > 0 && keepEmpty[0])
+}
+
+// NewRemote adds lazy MCP resolution to the activation tool.
+func NewRemote(provider SkillProvider, resolve func(context.Context, *skills.Skill) (*skills.Skill, error), read func(context.Context, *skills.Skill, string) ([]byte, error), keepEmpty bool) fantasy.AgentTool {
 	if provider == nil {
 		return nil
 	}
-	t := &activateSkillTool{info: fantasy.ToolInfo{Name: "activate_skill"}, provider: provider, state: &activationState{activated: make(map[string][32]byte)}}
-	t.keepEmpty = len(keepEmpty) > 0 && keepEmpty[0]
-	return t
+	return &activateSkillTool{info: fantasy.ToolInfo{Name: "activate_skill"}, provider: provider, resolve: resolve, read: read, keepEmpty: keepEmpty, state: &activationState{activated: make(map[string][32]byte)}}
+}
+
+// NewResourceTool reads listed MCP files. The callback checks activation.
+func NewResourceTool(provider SkillProvider, read func(context.Context, *skills.Skill, string) ([]byte, error)) fantasy.AgentTool {
+	if provider == nil || read == nil {
+		return nil
+	}
+	return &activateSkillTool{info: fantasy.ToolInfo{Name: "read_skill_resource"}, provider: provider, read: read, resource: true}
 }
 
 // Snapshot returns an immutable definition. If no names are eligible it
@@ -52,7 +71,7 @@ func New(_ []string, provider SkillProvider, keepEmpty ...bool) fantasy.AgentToo
 func (t *activateSkillTool) Snapshot() fantasy.AgentTool {
 	selected := make(map[string]*skills.Skill)
 	for _, s := range t.provider() {
-		if s != nil && !s.DisableModelInvocation {
+		if s != nil && !s.DisableModelInvocation && (!t.resource || (s.IsRemote() && len(s.MCPFiles) > 0)) {
 			selected[s.Name] = skills.Clone(s)
 		}
 	}
@@ -72,11 +91,14 @@ func (t *activateSkillTool) Snapshot() fantasy.AgentTool {
 	if len(enum) > 0 {
 		parameter["enum"] = enum
 	}
-	return &activateSkillTool{
-		keepEmpty: t.keepEmpty,
-		provider:  t.provider, state: t.state, selected: selected, providerOptions: t.providerOptions,
-		info: fantasy.ToolInfo{Name: "activate_skill", Description: "Activate a skill listed in <available_skills> to load its full instructions and bundled resource list.", Parameters: map[string]any{"name": parameter}, Required: []string{"name"}},
+	snapshot := *t
+	snapshot.selected = selected
+	snapshot.info = fantasy.ToolInfo{Name: "activate_skill", Description: "Activate a skill listed in <available_skills> to load its full instructions and bundled resource list.", Parameters: map[string]any{"name": parameter}, Required: []string{"name"}}
+	if t.resource {
+		parameter["description"] = "The exact name of the activated MCP skill."
+		snapshot.info = fantasy.ToolInfo{Name: "read_skill_resource", Description: "Read a listed text file from an activated MCP skill.", Parameters: map[string]any{"name": parameter, "path": map[string]any{"type": "string", "description": "Relative path from <skill_resources>."}}, Required: []string{"name", "path"}}
 	}
+	return &snapshot
 }
 
 func fingerprint(s *skills.Skill) [32]byte {
@@ -90,6 +112,7 @@ func (t *activateSkillTool) Run(ctx context.Context, call fantasy.ToolCall) (fan
 	}
 	var args struct {
 		Name string `json:"name"`
+		Path string `json:"path"`
 	}
 	if err := json.Unmarshal([]byte(call.Input), &args); err != nil {
 		return fantasy.NewTextErrorResponse(fmt.Sprintf("invalid arguments: %v", err)), nil
@@ -105,8 +128,6 @@ func (t *activateSkillTool) Run(ctx context.Context, call fantasy.ToolCall) (fan
 		}
 		return snapshot.Run(ctx, call)
 	}
-	t.state.mu.Lock()
-	defer t.state.mu.Unlock()
 	selected := t.selected[name]
 	var current *skills.Skill
 	for _, s := range t.provider() {
@@ -125,14 +146,36 @@ func (t *activateSkillTool) Run(ctx context.Context, call fantasy.ToolCall) (fan
 	if err := ctx.Err(); err != nil {
 		return fantasy.ToolResponse{}, err
 	}
-	if t.state.activated[name] == version {
+	if t.resource {
+		return t.readResource(ctx, selected, args.Path)
+	}
+	t.state.mu.Lock()
+	alreadyActive := t.state.activated[name] == version
+	t.state.mu.Unlock()
+	if alreadyActive {
 		return fantasy.NewTextResponse(fmt.Sprintf("Skill %q was already loaded earlier in this session.", name)), nil
 	}
 	// Workspace content is authoritative. Ordinary file-backed skills keep
 	// the historical activation-time reread, without changing the registered
 	// catalogue or the version selected for workspace entries.
 	activation := selected
-	if !selected.NoHostIO && selected.Path != "" {
+	if selected.IsRemote() {
+		if t.resolve == nil {
+			return fantasy.NewTextErrorResponse("MCP skill resolver unavailable"), nil
+		}
+		loaded, err := t.resolve(ctx, skills.Clone(selected))
+		if ctx.Err() != nil {
+			return fantasy.ToolResponse{}, ctx.Err()
+		}
+		if err != nil {
+			return fantasy.NewTextErrorResponse(fmt.Sprintf("failed to load skill %q: %v", name, err)), nil
+		}
+		if loaded == nil || loaded.DisableModelInvocation {
+			return fantasy.NewTextErrorResponse("MCP skill unavailable"), nil
+		}
+		activation = skills.Clone(selected)
+		activation.Content = loaded.Content
+	} else if !selected.NoHostIO && selected.Path != "" {
 		loaded, err := skills.LoadSkill(selected.Path)
 		if err != nil {
 			return fantasy.NewTextErrorResponse(fmt.Sprintf("failed to load skill %q: %v", name, err)), nil
@@ -143,6 +186,28 @@ func (t *activateSkillTool) Run(ctx context.Context, call fantasy.ToolCall) (fan
 	if err := ctx.Err(); err != nil {
 		return fantasy.ToolResponse{}, err
 	}
+	t.state.mu.Lock()
+	defer t.state.mu.Unlock()
+	if t.state.activated[name] == version {
+		return fantasy.NewTextResponse(fmt.Sprintf("Skill %q was already loaded earlier in this session.", name)), nil
+	}
 	t.state.activated[name] = version
 	return fantasy.NewTextResponse(content), nil
+}
+
+func (t *activateSkillTool) readResource(ctx context.Context, s *skills.Skill, path string) (fantasy.ToolResponse, error) {
+	if !fs.ValidPath(path) || path == "." || path == "SKILL.md" || strings.ContainsAny(path, "\\:\x00") || !slices.Contains(s.MCPFiles, path) {
+		return fantasy.NewTextErrorResponse("path must be a listed relative skill resource"), nil
+	}
+	data, err := t.read(ctx, skills.Clone(s), path)
+	if ctx.Err() != nil {
+		return fantasy.ToolResponse{}, ctx.Err()
+	}
+	if err != nil {
+		return fantasy.NewTextErrorResponse(fmt.Sprintf("read skill resource: %v", err)), nil
+	}
+	if !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
+		return fantasy.NewTextErrorResponse("skill resource is not text"), nil
+	}
+	return fantasy.NewTextResponse(string(data)), nil
 }

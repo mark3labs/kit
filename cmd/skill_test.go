@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"github.com/mark3labs/kit/pkg/kit"
 	"os"
 	"path/filepath"
 	"testing"
@@ -37,5 +38,16 @@ func TestCollectSkillsForValidation_PartialResults(t *testing.T) {
 	single, err := collectSkillsForValidation(good)
 	if err != nil || len(single) != 1 || single[0].Name != "good" {
 		t.Fatalf("single skill dir: got %+v, %v", single, err)
+	}
+}
+
+func TestRemoteSkillSource(t *testing.T) {
+	k := new(kit.Kit)
+	if err := k.SetSkills([]*kit.Skill{{Name: "docs-pdf", MCPServer: "docs"}}); err != nil {
+		t.Fatal(err)
+	}
+	got := collectSkillItems(k)
+	if len(got) != 1 || got[0].Source != "mcp:docs" || got[0].Name != "docs-pdf" {
+		t.Fatalf("items: %+v", got)
 	}
 }

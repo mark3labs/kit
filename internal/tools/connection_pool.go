@@ -216,7 +216,12 @@ func (p *MCPConnectionPool) performHealthCheck(ctx context.Context, conn *MCPCon
 	defer cancel()
 
 	// Try to list tools as a health check - this is a lightweight operation
-	_, err := conn.client.ListTools(healthCtx, mcp.ListToolsRequest{})
+	var err error
+	if conn.skillsOnly() {
+		err = conn.client.Ping(healthCtx)
+	} else {
+		_, err = conn.client.ListTools(healthCtx, mcp.ListToolsRequest{})
+	}
 	if err != nil {
 		if p.debugLogger != nil && p.debugLogger.IsDebugEnabled() {
 			p.debugLogger.LogDebug(fmt.Sprintf("[HEALTH_CHECK] Connection %s failed health check: %v", conn.serverName, err))
@@ -259,7 +264,7 @@ func (p *MCPConnectionPool) createConnection(ctx context.Context, serverName str
 		}
 	}
 
-	conn := &MCPConnection{}
+	conn := &MCPConnection{serverConfig: serverConfig}
 
 	if err := p.initializeClient(ctx, mcpClient, conn); err != nil {
 		// Streamable HTTP transport returns OAuth error during Initialize()
@@ -281,7 +286,6 @@ func (p *MCPConnectionPool) createConnection(ctx context.Context, serverName str
 
 	conn.client = mcpClient
 	conn.serverName = serverName
-	conn.serverConfig = serverConfig
 	conn.lastUsed = time.Now()
 	conn.isHealthy = true
 
@@ -497,6 +501,9 @@ func (p *MCPConnectionPool) initializeClient(ctx context.Context, c client.MCPCl
 		Tasks: mcp.NewTasksCapability(),
 	}
 
+	if conn != nil && !conn.serverConfig.DisableSkills {
+		initRequest.Params.Capabilities.Extensions = map[string]any{mcp.ExtensionSkills: map[string]any{}}
+	}
 	initResult, err := c.Initialize(initCtx, initRequest)
 	if err != nil {
 		return fmt.Errorf("initialization timeout or failed: %w", err)

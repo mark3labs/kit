@@ -3,6 +3,10 @@ package ui
 import (
 	"testing"
 
+	tea "charm.land/bubbletea/v2"
+
+	"github.com/mark3labs/kit/internal/app"
+
 	"github.com/mark3labs/kit/internal/ui/commands"
 )
 
@@ -66,5 +70,38 @@ func TestCommandBadge(t *testing.T) {
 		if got := commandBadge(cat); got != want {
 			t.Errorf("commandBadge(%q) = %q; want %q", cat, got, want)
 		}
+	}
+}
+
+func TestRemoteSkillCompletionAndSubmit(t *testing.T) {
+	ctrl := &stubAppController{}
+	m, _, _ := newTestAppModel(ctrl)
+	ic := NewInputComponent(80, ctrl)
+	m.input = ic
+	items := []SkillItem{{Name: "docs-pdf", Source: "mcp:docs", Description: "Read PDF"}}
+	m.getSkillItems = func() []SkillItem { return items }
+	m.reloadSkills = func() error { t.Fatal("MCP refresh reloaded local files"); return nil }
+	ic.textarea.SetValue("/docs-")
+	ic.showPopup = true
+	m = sendMsg(m, app.MCPToolsReadyEvent{})
+	if len(ic.filtered) != 1 || ic.filtered[0].Command.Name != "/docs-pdf" || ic.filtered[0].Command.Description != "(mcp:docs) Read PDF" {
+		t.Fatalf("unexpected completion: %+v", ic.filtered)
+	}
+	m = sendMsg(m, ic.handleSubmit("/docs-pdf page 4")())
+	if len(ctrl.runCalls) != 1 || ctrl.runCalls[0] != "/docs-pdf page 4" {
+		t.Fatalf("SDK prompt: %v", ctrl.runCalls)
+	}
+	items = []SkillItem{{Name: "new-pdf", Source: "mcp:new"}}
+	ic.textarea.Reset()
+	ic.showPopup = false
+	sendMsg(m, tea.KeyPressMsg{Code: '/', Text: "/"})
+	var names []string
+	for _, match := range ic.filtered {
+		if match.Command.Category == "Skills" {
+			names = append(names, match.Command.Name)
+		}
+	}
+	if len(names) != 1 || names[0] != "/new-pdf" {
+		t.Fatalf("skills after runtime change: %v", names)
 	}
 }

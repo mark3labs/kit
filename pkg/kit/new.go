@@ -518,18 +518,13 @@ func resolveMCPConfig(v *viper.Viper, opts *Options) (*config.Config, error) {
 // withSkillTool retains activation state even with an empty catalogue.
 // Request composition omits empty definitions unless opted in. A caller-supplied tool wins.
 // liveKit returns nil until construction completes.
-func withSkillTool(extraTools []Tool, loadedSkills []*Skill, liveKit func() *Kit, keepEmpty bool) []Tool {
+func withSkillTool(extraTools []Tool, loadedSkills []*Skill, liveKit func() *Kit, keepEmpty, remote bool) []Tool {
 	for _, t := range extraTools {
 		if t.Info().Name == "activate_skill" {
 			return extraTools
 		}
 	}
-	names := make([]string, 0, len(loadedSkills))
-	for _, s := range loadedSkills {
-		if !s.DisableModelInvocation {
-			names = append(names, s.Name)
-		}
-	}
+
 	provider := func() []*skills.Skill {
 		k := liveKit()
 		if k == nil {
@@ -537,9 +532,20 @@ func withSkillTool(extraTools []Tool, loadedSkills []*Skill, liveKit func() *Kit
 		}
 		return k.GetSkills()
 	}
-	if t := skilltool.New(names, provider, keepEmpty); t != nil {
-		extraTools = append(extraTools, t)
+	resolve := func(ctx context.Context, s *Skill) (*Skill, error) { return liveKit().resolveSkill(ctx, s) }
+	read := func(ctx context.Context, s *Skill, path string) ([]byte, error) {
+		return liveKit().readRemoteResource(ctx, s, path)
 	}
+	extraTools = append(extraTools, skilltool.NewRemote(provider, resolve, read, keepEmpty))
+	if !remote {
+		return extraTools
+	}
+	for _, t := range extraTools {
+		if t.Info().Name == "read_skill_resource" {
+			return extraTools
+		}
+	}
+	extraTools = append(extraTools, skilltool.NewResourceTool(provider, read))
 	return extraTools
 }
 

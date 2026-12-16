@@ -18,12 +18,15 @@ import (
 // local (stdio) and remote (StreamableHTTP/SSE) server types.
 // It maintains backward compatibility with legacy configuration formats.
 type MCPServerConfig struct {
-	Type          string            `json:"type"`
-	Command       []string          `json:"command,omitempty"`
-	Environment   map[string]string `json:"environment,omitempty"`
-	URL           string            `json:"url,omitempty"`
-	AllowedTools  []string          `json:"allowedTools,omitempty" yaml:"allowedTools,omitempty"`
-	ExcludedTools []string          `json:"excludedTools,omitempty" yaml:"excludedTools,omitempty"`
+	Type           string            `json:"type"`
+	Command        []string          `json:"command,omitempty"`
+	Environment    map[string]string `json:"environment,omitempty"`
+	URL            string            `json:"url,omitempty"`
+	AllowedTools   []string          `json:"allowedTools,omitempty" yaml:"allowedTools,omitempty"`
+	ExcludedTools  []string          `json:"excludedTools,omitempty" yaml:"excludedTools,omitempty"`
+	DisableSkills  bool              `json:"disableSkills,omitempty" yaml:"disableSkills,omitempty"`
+	AllowedSkills  []string          `json:"allowedSkills,omitempty" yaml:"allowedSkills,omitempty"`
+	ExcludedSkills []string          `json:"excludedSkills,omitempty" yaml:"excludedSkills,omitempty"`
 
 	// OAuth configuration for remote servers that don't support dynamic
 	// client registration (e.g. GitHub). When OAuthClientID is set, it is
@@ -84,6 +87,9 @@ func (s *MCPServerConfig) UnmarshalJSON(data []byte) error {
 		Headers           []string          `json:"headers,omitempty"`
 		AllowedTools      []string          `json:"allowedTools,omitempty" yaml:"allowedTools,omitempty"`
 		ExcludedTools     []string          `json:"excludedTools,omitempty" yaml:"excludedTools,omitempty"`
+		DisableSkills     bool              `json:"disableSkills,omitempty" yaml:"disableSkills,omitempty"`
+		AllowedSkills     []string          `json:"allowedSkills,omitempty" yaml:"allowedSkills,omitempty"`
+		ExcludedSkills    []string          `json:"excludedSkills,omitempty" yaml:"excludedSkills,omitempty"`
 		OAuthClientID     string            `json:"oauthClientId,omitempty" yaml:"oauthClientId,omitempty"`
 		OAuthClientSecret string            `json:"oauthClientSecret,omitempty" yaml:"oauthClientSecret,omitempty"`
 		OAuthScopes       []string          `json:"oauthScopes,omitempty" yaml:"oauthScopes,omitempty"`
@@ -93,15 +99,18 @@ func (s *MCPServerConfig) UnmarshalJSON(data []byte) error {
 
 	// Also try legacy format
 	type legacyFormat struct {
-		Transport     string         `json:"transport,omitempty"`
-		Command       string         `json:"command,omitempty"`
-		Args          []string       `json:"args,omitempty"`
-		Env           map[string]any `json:"env,omitempty"`
-		URL           string         `json:"url,omitempty"`
-		Headers       []string       `json:"headers,omitempty"`
-		AllowedTools  []string       `json:"allowedTools,omitempty" yaml:"allowedTools,omitempty"`
-		ExcludedTools []string       `json:"excludedTools,omitempty" yaml:"excludedTools,omitempty"`
-		TasksMode     string         `json:"tasksMode,omitempty" yaml:"tasksMode,omitempty"`
+		Transport      string         `json:"transport,omitempty"`
+		Command        string         `json:"command,omitempty"`
+		Args           []string       `json:"args,omitempty"`
+		Env            map[string]any `json:"env,omitempty"`
+		URL            string         `json:"url,omitempty"`
+		Headers        []string       `json:"headers,omitempty"`
+		AllowedTools   []string       `json:"allowedTools,omitempty" yaml:"allowedTools,omitempty"`
+		ExcludedTools  []string       `json:"excludedTools,omitempty" yaml:"excludedTools,omitempty"`
+		DisableSkills  bool           `json:"disableSkills,omitempty" yaml:"disableSkills,omitempty"`
+		AllowedSkills  []string       `json:"allowedSkills,omitempty" yaml:"allowedSkills,omitempty"`
+		ExcludedSkills []string       `json:"excludedSkills,omitempty" yaml:"excludedSkills,omitempty"`
+		TasksMode      string         `json:"tasksMode,omitempty" yaml:"tasksMode,omitempty"`
 	}
 
 	// Try new format first
@@ -114,6 +123,9 @@ func (s *MCPServerConfig) UnmarshalJSON(data []byte) error {
 		s.Headers = newConfig.Headers
 		s.AllowedTools = newConfig.AllowedTools
 		s.ExcludedTools = newConfig.ExcludedTools
+		s.AllowedSkills = newConfig.AllowedSkills
+		s.ExcludedSkills = newConfig.ExcludedSkills
+		s.DisableSkills = newConfig.DisableSkills
 		s.OAuthClientID = newConfig.OAuthClientID
 		s.OAuthClientSecret = newConfig.OAuthClientSecret
 		s.OAuthScopes = newConfig.OAuthScopes
@@ -139,6 +151,9 @@ func (s *MCPServerConfig) UnmarshalJSON(data []byte) error {
 	s.Headers = legacyConfig.Headers
 	s.AllowedTools = legacyConfig.AllowedTools
 	s.ExcludedTools = legacyConfig.ExcludedTools
+	s.AllowedSkills = legacyConfig.AllowedSkills
+	s.ExcludedSkills = legacyConfig.ExcludedSkills
+	s.DisableSkills = legacyConfig.DisableSkills
 	s.TasksMode = legacyConfig.TasksMode
 
 	// Infer type from legacy format for better compatibility
@@ -388,6 +403,9 @@ func (s *MCPServerConfig) GetTransportType() string {
 // error describing any validation failures.
 func (c *Config) Validate() error {
 	for serverName, serverConfig := range c.MCPServers {
+		if len(serverConfig.AllowedSkills) > 0 && len(serverConfig.ExcludedSkills) > 0 {
+			return fmt.Errorf("server %s: allowedSkills and excludedSkills are mutually exclusive", serverName)
+		}
 		if len(serverConfig.AllowedTools) > 0 && len(serverConfig.ExcludedTools) > 0 {
 			return fmt.Errorf("server %s: allowedTools and excludedTools are mutually exclusive", serverName)
 		}

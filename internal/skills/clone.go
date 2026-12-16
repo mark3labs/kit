@@ -9,6 +9,7 @@ func Clone(s *Skill) *Skill {
 	}
 	copied := *s
 	copied.Metadata = maps.Clone(s.Metadata)
+	copied.MCPFiles = append([]string(nil), s.MCPFiles...)
 	copied.Tags = append([]string(nil), s.Tags...)
 	return &copied
 }

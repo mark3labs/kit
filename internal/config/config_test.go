@@ -744,3 +744,23 @@ func TestConfig_Validate_TasksMode(t *testing.T) {
 		}
 	})
 }
+
+func TestMCPServerSkillFilters(t *testing.T) {
+	for _, data := range []string{
+		`{"type":"remote","url":"https://example.org","disableSkills":true,"allowedSkills":["guide"]}`,
+		`{"transport":"stdio","command":"test","disableSkills":true,"allowedSkills":["guide"]}`,
+	} {
+		var sc MCPServerConfig
+		if err := json.Unmarshal([]byte(data), &sc); err != nil {
+			t.Fatal(err)
+		}
+		if !sc.DisableSkills || len(sc.AllowedSkills) != 1 || sc.AllowedSkills[0] != "guide" {
+			t.Fatalf("filters: %+v", sc)
+		}
+		sc.ExcludedSkills = []string{"other"}
+		cfg := Config{MCPServers: map[string]MCPServerConfig{"docs": sc}}
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "allowedSkills") {
+			t.Fatalf("conflicting filters: %v", err)
+		}
+	}
+}

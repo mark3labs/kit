@@ -53,10 +53,16 @@ type Skill struct {
 	// for NoHostIO skills it may be a workspace-relative path.
 	Path string `yaml:"-" json:"path"`
 	// NoHostIO marks content supplied by a non-host workspace. Content is
-	// authoritative and Path is metadata only. Resources returns nil without
+	// authoritative and Path is metadata only. For workspace skills, Resources returns nil without
 	// any host filesystem calls, including for symlinked resource directories.
 	// Assets remain live workspace data for the caller's sandbox tools.
 	NoHostIO bool `yaml:"-" json:"no_host_io,omitempty"`
+
+	// MCP skills have no host path. MCPFiles excludes SKILL.md.
+	MCPServer  string   `yaml:"-" json:"mcp_server,omitempty"`
+	MCPURI     string   `yaml:"-" json:"mcp_uri,omitempty"`
+	MCPVersion string   `yaml:"-" json:"mcp_version,omitempty"`
+	MCPFiles   []string `yaml:"-" json:"mcp_files,omitempty"`
 
 	// License is an optional SPDX license identifier (spec field).
 	License string `yaml:"license,omitempty" json:"license,omitempty"`
@@ -236,9 +242,12 @@ const maxResources = 50
 // Resources walks one level into the skill's scripts/, references/, and
 // assets/ subdirectories and returns the relative paths of any files found
 // (slash-separated, relative to BaseDir). The result is capped at 50 entries.
-// It returns nil without host I/O when NoHostIO is true. Otherwise it lists
-// resource directories even if the source file no longer exists.
+// For MCP skills it returns the discovery list without host I/O.
+// Other NoHostIO skills return nil.
 func (s *Skill) Resources() []string {
+	if s.IsRemote() {
+		return append([]string(nil), s.MCPFiles...)
+	}
 	if s.NoHostIO {
 		return nil
 	}
@@ -328,7 +337,7 @@ func parseSkill(data []byte, srcPath, storePath string) (*Skill, error) {
 	}
 
 	// Fallback: derive name from filename if frontmatter didn't set one.
-	if skill.Name == "" {
+	if skill.Name == "" && srcPath != "" {
 		base := filepath.Base(srcPath)
 		ext := filepath.Ext(base)
 		skill.Name = strings.TrimSuffix(base, ext)
@@ -679,8 +688,8 @@ func finalizeSkills(loaded []*Skill) []*Skill {
 }
 
 // FormatForPrompt formats skills as metadata-only XML for inclusion in a
-// system prompt. Only the name, description, and file location are included;
-// the agent reads the full skill file on demand using the read tool. Skill
+// system prompt. The agent loads local files with read and MCP skills
+// with activate_skill. Skill
 // fields are XML-escaped so that descriptions containing <, >, & or quotes
 // produce valid markup. Skills with DisableModelInvocation set are omitted
 // from the catalog (they remain available via the /<name> slash command).
@@ -691,8 +700,24 @@ func FormatForPrompt(skills []*Skill) string {
 
 	var buf bytes.Buffer
 	buf.WriteString("The following skills provide specialized instructions for specific tasks.\n")
-	buf.WriteString("Use the read tool to load a skill's file when the task matches its description.\n")
-	buf.WriteString("When a skill file references a relative path, resolve it against the skill directory (parent of SKILL.md) and use that absolute path in tool commands.\n")
+	var local, remote bool
+	for _, s := range skills {
+		if s.DisableModelInvocation {
+			continue
+		}
+		if s.IsRemote() {
+			remote = true
+		} else {
+			local = true
+		}
+	}
+	if local {
+		buf.WriteString("Use the read tool to load a local skill's file when the task matches its description.\n")
+		buf.WriteString("When a local skill file references a relative path, resolve it against the skill directory (parent of SKILL.md) and use that absolute path in tool commands.\n")
+	}
+	if remote {
+		buf.WriteString("For MCP skills, use activate_skill instead of local file tools. Read listed files with read_skill_resource(name, path).\n")
+	}
 	buf.WriteString("\n<available_skills>\n")
 
 	emitted := 0
@@ -708,7 +733,11 @@ func FormatForPrompt(skills []*Skill) string {
 		if s.Compatibility != "" {
 			fmt.Fprintf(&buf, "    <compatibility>%s</compatibility>\n", escapeXML(s.Compatibility))
 		}
-		fmt.Fprintf(&buf, "    <location>%s</location>\n", escapeXML(s.Path))
+		if s.IsRemote() {
+			fmt.Fprintf(&buf, "    <mcp_server>%s</mcp_server>\n", escapeXML(s.MCPServer))
+		} else {
+			fmt.Fprintf(&buf, "    <location>%s</location>\n", escapeXML(s.Path))
+		}
 		buf.WriteString("  </skill>\n")
 		emitted++
 	}
@@ -738,9 +767,14 @@ func escapeXML(s string) string {
 // block with a single marker.
 func FormatActivation(s *Skill) string {
 	var buf strings.Builder
-	fmt.Fprintf(&buf, "<skill_content name=%q location=%q>\n", s.Name, s.Path)
-	if base := s.BaseDir(); base != "" {
-		fmt.Fprintf(&buf, "References are relative to %s.\n\n", base)
+	if s.IsRemote() {
+		fmt.Fprintf(&buf, "<skill_content name=%q mcp_server=%q>\n", escapeXML(s.Name), escapeXML(s.MCPServer))
+		buf.WriteString("Use read_skill_resource with the skill name and a listed relative path, not local file tools.\n\n")
+	} else {
+		fmt.Fprintf(&buf, "<skill_content name=%q location=%q>\n", s.Name, s.Path)
+		if base := s.BaseDir(); base != "" {
+			fmt.Fprintf(&buf, "References are relative to %s.\n\n", base)
+		}
 	}
 	buf.WriteString(s.Content)
 	if res := FormatResources(s.Resources()); res != "" {
