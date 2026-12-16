@@ -12,8 +12,8 @@ import (
 // mode. A project .kit.yml can define mcpServers, which spawn processes, and
 // can override system-prompt. Bare mode must not read it.
 func TestBareConfig_SkipsProjectConfig(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
+	isolateHome(t)
+	clearKitEnv(t)
 
 	project := t.TempDir()
 	cfg := "model: project/should-not-load\n"
@@ -44,6 +44,8 @@ func TestBareConfig_SkipsProjectConfig(t *testing.T) {
 // TestBareConfig_KeepsExplicitConfigFile confirms --config still wins under
 // bare mode. Bare drops discovery, not an explicitly named file.
 func TestBareConfig_KeepsExplicitConfigFile(t *testing.T) {
+	isolateHome(t)
+	clearKitEnv(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "custom.yml")
 	if err := os.WriteFile(path, []byte("model: explicit/model\n"), 0o644); err != nil {
@@ -63,8 +65,8 @@ func TestBareConfig_KeepsExplicitConfigFile(t *testing.T) {
 // Without it bare mode would lose API keys and the default model, making the
 // flag unusable rather than merely quiet.
 func TestBareConfig_KeepsHomeConfig(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
+	home := isolateHome(t)
+	clearKitEnv(t)
 	if err := os.WriteFile(filepath.Join(home, ".kit.yml"), []byte("model: home/model\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}

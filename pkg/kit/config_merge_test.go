@@ -17,6 +17,10 @@ import (
 // shell) would win over the test fixtures and break assertions.
 func clearKitEnv(t *testing.T) {
 	t.Helper()
+	// Discovery tests must not read the developer's XDG directory.
+	t.Setenv("USERPROFILE", os.Getenv("HOME"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(os.Getenv("HOME"), ".config"))
+	t.Cleanup(func() { config.SetConfigPath("") })
 	for _, kv := range os.Environ() {
 		name, value, ok := strings.Cut(kv, "=")
 		if !ok || !strings.HasPrefix(name, "KIT_") {

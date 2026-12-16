@@ -112,6 +112,8 @@ func newIsolatedTestEnv(t *testing.T) {
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
 	t.Setenv("XDG_DATA_HOME", filepath.Join(home, ".local", "share"))
+	clearKitEnv(t)
+	writeXDGConfig(t, filepath.Join(home, ".config"), "yml", "temperature: 0.456\n")
 	if err := os.WriteFile(filepath.Join(home, ".kit.yml"), []byte("temperature: 0.123\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +148,7 @@ func TestNewIsolatedAgent_LoadsNothingAmbient(t *testing.T) {
 	newIsolatedTestEnv(t)
 	k := newIsolatedTestKit(t)
 
-	if got := k.v.GetFloat64("temperature"); got == 0.123 {
+	if got := k.v.GetFloat64("temperature"); got == 0.123 || got == 0.456 {
 		t.Error("isolated agent loaded ~/.kit.yml")
 	}
 	if got := k.GetContextFiles(); len(got) != 0 {
@@ -179,8 +181,8 @@ func TestNewIsolatedAgent_OptIns(t *testing.T) {
 		WithCoreTools("read"),
 	)
 
-	if got := k.v.GetFloat64("temperature"); got != 0.123 {
-		t.Errorf("WithConfig: temperature = %v, want 0.123 from ~/.kit.yml", got)
+	if got := k.v.GetFloat64("temperature"); got != 0.456 {
+		t.Errorf("WithConfig: temperature = %v, want 0.456 from XDG config", got)
 	}
 	if got := k.GetContextFiles(); len(got) != 1 {
 		t.Errorf("WithContextFiles: want 1 context file, got %d", len(got))

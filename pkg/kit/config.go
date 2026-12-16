@@ -86,7 +86,7 @@ func InitConfig(configFile string, debug bool) error {
 // [InitConfigWithOptions].
 type ConfigInitOptions struct {
 	// ConfigFile is an explicit config file path. Empty means search the
-	// default locations (working directory, then home directory).
+	// default locations (project, XDG global, then legacy home config).
 	ConfigFile string
 
 	// Debug prints warnings about missing configs to stderr.
@@ -94,8 +94,8 @@ type ConfigInitOptions struct {
 
 	// Bare skips config discovery in the current working directory, so a
 	// project-local .kit.yml cannot contribute settings — most importantly
-	// mcpServers, which spawn processes, and system-prompt. The home
-	// directory config is still loaded, as are KIT_* environment overrides.
+	// mcpServers, which spawn processes, and system-prompt. Both XDG and
+	// legacy home configs still load, as do KIT_* environment overrides.
 	// An explicit ConfigFile is always honoured.
 	Bare bool
 }
@@ -139,8 +139,18 @@ func initConfig(v *viper.Viper, configFile string, debug, bare, createDefault bo
 		return loadConfigWithEnvSubstitution(v, configFile)
 	}
 
-	// Give first-time CLI users a template to edit (create default if none found).
-	if createDefault {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return fmt.Errorf("error finding home directory: %w", err)
+	}
+	xdgPath, err := findConfigFileWithBase(xdgConfigDir(home), "kit", true)
+	if err != nil {
+		return err
+	}
+
+	// Keep the legacy first-run template, but do not create a redundant
+	// global file when the user already has an XDG config.
+	if createDefault && xdgPath == "" {
 		if err := config.EnsureConfigExists(); err != nil {
 			if debug {
 				fmt.Fprintf(os.Stderr, "Warning: Could not create default config file: %v\n", err)
@@ -148,48 +158,41 @@ func initConfig(v *viper.Viper, configFile string, debug, bare, createDefault bo
 		}
 	}
 
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return fmt.Errorf("error finding home directory: %w", err)
-	}
-
-	// Current directory has higher priority than home directory. Bare mode
-	// drops the working directory entirely so an unfamiliar project cannot
-	// inject settings simply because Kit was started inside it.
-	//
-	// Viper's ReadInConfig loads only the FIRST file it finds. A project
-	// .kit.yml therefore used to hide the home .kit.yml completely: every
-	// key in the home file (customModels, mcpServers, model, ...) was lost.
-	// When both files exist we now load and deep-merge them instead, with
-	// the project file winning per key.
-	projectPath := ""
+	// Sources are ordered from lowest to highest priority. Retain the first
+	// occurrence of a path so starting in HOME cannot promote its legacy
+	// config above the XDG layer. Bare mode never probes the project.
+	candidates := []string{findConfigFile(home), xdgPath}
 	if !bare {
-		projectPath = findConfigFile(".")
+		candidates = append(candidates, findConfigFile("."))
 	}
-	homePath := findConfigFile(home)
-	if projectPath != "" && sameFile(projectPath, homePath) {
-		// Started inside the home directory: one file, no merge.
-		homePath, projectPath = projectPath, ""
-	}
-
-	if projectPath != "" && homePath != "" {
-		if err := mergeConfigFiles(v, homePath, projectPath); err != nil {
-			return err
+	var paths []string
+	for _, path := range candidates {
+		if path == "" {
+			continue
 		}
-		return nil
+		duplicate := false
+		for _, existing := range paths {
+			if sameFile(path, existing) {
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate {
+			paths = append(paths, path)
+		}
 	}
 
-	loadedPath := projectPath
-	if loadedPath == "" {
-		loadedPath = homePath
-	}
-	if loadedPath == "" {
+	switch len(paths) {
+	case 0:
 		if debug {
-			fmt.Fprintf(os.Stderr, "No config file found in current directory or home directory\n")
+			fmt.Fprintf(os.Stderr, "No config file found in current, XDG, or home directory\n")
 		}
 		return nil
+	case 1:
+		return loadConfigWithEnvSubstitution(v, paths[0])
+	default:
+		return mergeConfigFiles(v, paths...)
 	}
-	return loadConfigWithEnvSubstitution(v, loadedPath)
 }
 
 // configExts lists the config file extensions findConfigFile probes, in the
@@ -201,16 +204,44 @@ var configExts = []string{"json", "yaml", "yml"}
 // findConfigFile returns the absolute path of the first existing
 // .kit.{json,yaml,yml} file in dir, or "" when the directory holds none.
 func findConfigFile(dir string) string {
-	for _, ext := range configExts {
-		p := filepath.Join(dir, ".kit."+ext)
-		if st, err := os.Stat(p); err == nil && !st.IsDir() {
-			if abs, err := filepath.Abs(p); err == nil {
-				return abs
-			}
-			return p
-		}
+	// Preserve legacy discovery's treatment of inaccessible candidates.
+	path, _ := findConfigFileWithBase(dir, ".kit", false)
+	return path
+}
+
+// xdgConfigDir uses the same XDG-style fallback on every platform.
+func xdgConfigDir(home string) string {
+	if dir := os.Getenv("XDG_CONFIG_HOME"); dir != "" {
+		return filepath.Join(dir, "kit")
 	}
-	return ""
+	return filepath.Join(home, ".config", "kit")
+}
+
+// findConfigFileWithBase probes supported extensions for basename in dir.
+// strict reports filesystem failures; legacy discovery skips failed candidates.
+func findConfigFileWithBase(dir, basename string, strict bool) (string, error) {
+	for _, ext := range configExts {
+		p := filepath.Join(dir, basename+"."+ext)
+		st, err := os.Stat(p)
+		if os.IsNotExist(err) || (err != nil && !strict) {
+			continue
+		}
+		if err != nil {
+			return "", fmt.Errorf("error inspecting config file %q: %w", p, err)
+		}
+		if st.IsDir() {
+			continue
+		}
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			if !strict {
+				return p, nil
+			}
+			return "", fmt.Errorf("error resolving config file %q: %w", p, err)
+		}
+		return abs, nil
+	}
+	return "", nil
 }
 
 // sameFile reports whether two config paths point at the same file.
@@ -229,41 +260,34 @@ func sameFile(a, b string) bool {
 	return filepath.Clean(absA) == filepath.Clean(absB)
 }
 
-// mergeConfigFiles loads both config files into v and deep-merges them.
-// overlay (the project file) wins per key: nested maps merge recursively,
-// every other value (scalars, lists) is replaced whole. Environment
-// substitution runs on each file before the merge. KIT_* env overrides keep
-// working because the merged document goes through v.ReadConfig, and env
-// variables still win over file values at read time.
-func mergeConfigFiles(v *viper.Viper, base, overlay string) error {
-	baseMap, err := parseConfigFileMap(base)
-	if err != nil {
-		return err
+// mergeConfigFiles loads sources in ascending priority. Nested maps merge,
+// scalars and lists replace, and MCP entries replace whole. Each file gets
+// environment substitution before merging; KIT_* overrides still win at read time.
+func mergeConfigFiles(v *viper.Viper, paths ...string) error {
+	var merged map[string]any
+	keySources := make(map[string]string)
+	for _, path := range paths {
+		source, err := parseConfigFileMap(path)
+		if err != nil {
+			return err
+		}
+		// Match Viper's case-insensitive keys before merging.
+		normalized := insensitiviseMap(source)
+		merged = deepMergeMaps(merged, normalized)
+		for key := range normalized {
+			keySources[key] = path
+		}
 	}
-	overlayMap, err := parseConfigFileMap(overlay)
-	if err != nil {
-		return err
-	}
-
-	// Viper lowercases every key when it reads a config. Lowercase both
-	// maps before the merge so key matching is deterministic when the two
-	// files spell the same key differently (e.g. "baseUrl" vs "baseurl").
-	data, err := yaml.Marshal(deepMergeMaps(insensitiviseMap(baseMap), insensitiviseMap(overlayMap)))
+	data, err := yaml.Marshal(merged)
 	if err != nil {
 		return fmt.Errorf("error merging config files: %w", err)
 	}
 
-	// Record the base directory per top-level key: a value inherited from
-	// the home file keeps resolving relative paths against the home
-	// directory, while a project value resolves against the project
-	// directory. SetConfigPath(overlay) is the fallback for keys with no
-	// recorded file and resets stale per-key entries.
-	config.SetConfigPath(overlay)
-	for k := range baseMap {
-		config.SetConfigPathForKey(k, base)
-	}
-	for k := range overlayMap {
-		config.SetConfigPathForKey(k, overlay)
+	// The highest source is the fallback; each top-level key keeps the
+	// directory of its latest defining source. Reset stale per-key entries.
+	config.SetConfigPath(paths[len(paths)-1])
+	for key, path := range keySources {
+		config.SetConfigPathForKey(key, path)
 	}
 
 	v.SetConfigType("yaml")

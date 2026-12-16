@@ -117,8 +117,9 @@ func WithProviderURL(url string) Option { return func(o *Options) { o.ProviderUR
 func WithProviderWire(wire string) Option { return func(o *Options) { o.ProviderWire = wire } }
 
 // WithConfigFile sets an explicit config file path, overriding the default
-// .kit.yml search. Only that file is loaded. An explicit file always loads,
-// so WithConfigFile also cancels the config part of [Isolated].
+// project, XDG global, and legacy home config search. Only that file is loaded.
+// An explicit file always loads, so WithConfigFile also cancels the config
+// part of [Isolated].
 func WithConfigFile(path string) Option {
 	return func(o *Options) {
 		o.ConfigFile = path
@@ -148,7 +149,7 @@ func Ephemeral() Option { return func(o *Options) { o.NoSession = true } }
 // the host by itself. Use it when you embed Kit in an application and want
 // the agent to depend only on what the application passes in:
 //
-//   - no .kit.yml loading, which also means no MCP servers from the user's
+//   - no config file loading, which also means no MCP servers from the user's
 //     config (Options.SkipConfig; KIT_* environment variables still apply)
 //   - no project context files such as AGENTS.md (Options.NoContextFiles)
 //   - no skills (Options.NoSkills)
@@ -198,9 +199,9 @@ func NewIsolatedAgent(ctx context.Context, opts ...Option) (*Kit, error) {
 	return NewAgent(ctx, append([]Option{Isolated()}, opts...)...)
 }
 
-// WithConfig enables .kit.yml discovery again (the home and project config
-// files). It cancels the config part of [Isolated]. To load one specific
-// file, use [WithConfigFile].
+// WithConfig enables config discovery again (legacy home, XDG global, and
+// project files, in ascending priority). It cancels the config part of
+// [Isolated]. To load one specific file, use [WithConfigFile].
 func WithConfig() Option { return func(o *Options) { o.SkipConfig = false } }
 
 // WithContextFiles enables loading of project context files (AGENTS.md)

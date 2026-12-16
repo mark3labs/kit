@@ -1512,7 +1512,7 @@ type Options struct {
 	// (use the config file or env var to opt back out).
 	TLSSkipVerify bool
 
-	// SkipConfig, when true, skips loading .kit.yml configuration files.
+	// SkipConfig, when true, skips all legacy home, XDG, and project config files.
 	// Viper defaults (setSDKDefaults) and environment variables (KIT_*)
 	// are still applied. Use this for fully programmatic configuration.
 	SkipConfig bool

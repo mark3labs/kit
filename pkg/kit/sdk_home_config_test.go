@@ -19,6 +19,7 @@ func isolateHome(t *testing.T) string {
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
 	t.Setenv("XDG_DATA_HOME", filepath.Join(home, ".local", "share"))
 	t.Chdir(t.TempDir())
+	clearKitEnv(t)
 	return home
 }
 
