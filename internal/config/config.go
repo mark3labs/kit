@@ -398,47 +398,58 @@ func (s *MCPServerConfig) GetTransportType() string {
 	return "stdio" // default
 }
 
-// Validate validates the configuration, ensuring required fields are present
-// for each server type and that tool filters are used correctly. Returns an
-// error describing any validation failures.
+// Validate checks the filters, task mode and transport of each MCP server.
 func (c *Config) Validate() error {
-	for serverName, serverConfig := range c.MCPServers {
-		if len(serverConfig.AllowedSkills) > 0 && len(serverConfig.ExcludedSkills) > 0 {
-			return fmt.Errorf("server %s: allowedSkills and excludedSkills are mutually exclusive", serverName)
+	for name, server := range c.MCPServers {
+		if err := server.validateOptions(name); err != nil {
+			return err
 		}
-		if len(serverConfig.AllowedTools) > 0 && len(serverConfig.ExcludedTools) > 0 {
-			return fmt.Errorf("server %s: allowedTools and excludedTools are mutually exclusive", serverName)
+		if err := server.validateTransport(name); err != nil {
+			return err
 		}
+	}
+	return nil
+}
 
-		// Reject unknown tasksMode values up front so a typo (e.g. "alwasy")
-		// fails loud here instead of being silently downgraded to "auto" by
-		// the runtime parser. Comparison is case-insensitive to match
-		// tools.ParseTaskMode.
-		switch strings.ToLower(strings.TrimSpace(serverConfig.TasksMode)) {
-		case "", "auto", "never", "always":
-			// ok
-		default:
-			return fmt.Errorf("server %s: invalid tasksMode %q (expected one of: auto, never, always)", serverName, serverConfig.TasksMode)
-		}
+func (serverConfig MCPServerConfig) validateOptions(serverName string) error {
+	if len(serverConfig.AllowedSkills) > 0 && len(serverConfig.ExcludedSkills) > 0 {
+		return fmt.Errorf("server %s: allowedSkills and excludedSkills are mutually exclusive", serverName)
+	}
+	if len(serverConfig.AllowedTools) > 0 && len(serverConfig.ExcludedTools) > 0 {
+		return fmt.Errorf("server %s: allowedTools and excludedTools are mutually exclusive", serverName)
+	}
 
-		transport := serverConfig.GetTransportType()
-		switch transport {
-		case "stdio":
-			// Check both new and legacy command formats
-			if len(serverConfig.Command) == 0 && serverConfig.Transport == "" {
-				return fmt.Errorf("server %s: command is required for stdio transport", serverName)
-			}
-		case "sse", "streamable":
-			if serverConfig.URL == "" {
-				return fmt.Errorf("server %s: url is required for %s transport", serverName, transport)
-			}
-		case "inprocess":
-			if serverConfig.InProcessServer == nil {
-				return fmt.Errorf("server %s: InProcessServer is required for inprocess transport", serverName)
-			}
-		default:
-			return fmt.Errorf("server %s: unsupported transport type '%s'. Supported types: stdio, sse, streamable, inprocess", serverName, transport)
+	// Reject unknown tasksMode values up front so a typo (e.g. "alwasy")
+	// fails loud here instead of being silently downgraded to "auto" by
+	// the runtime parser. Comparison is case-insensitive to match
+	// tools.ParseTaskMode.
+	switch strings.ToLower(strings.TrimSpace(serverConfig.TasksMode)) {
+	case "", "auto", "never", "always":
+		// ok
+	default:
+		return fmt.Errorf("server %s: invalid tasksMode %q (expected one of: auto, never, always)", serverName, serverConfig.TasksMode)
+	}
+	return nil
+}
+
+func (serverConfig MCPServerConfig) validateTransport(serverName string) error {
+	transport := serverConfig.GetTransportType()
+	switch transport {
+	case "stdio":
+		// Check both new and legacy command formats
+		if len(serverConfig.Command) == 0 && serverConfig.Transport == "" {
+			return fmt.Errorf("server %s: command is required for stdio transport", serverName)
 		}
+	case "sse", "streamable":
+		if serverConfig.URL == "" {
+			return fmt.Errorf("server %s: url is required for %s transport", serverName, transport)
+		}
+	case "inprocess":
+		if serverConfig.InProcessServer == nil {
+			return fmt.Errorf("server %s: InProcessServer is required for inprocess transport", serverName)
+		}
+	default:
+		return fmt.Errorf("server %s: unsupported transport type '%s'. Supported types: stdio, sse, streamable, inprocess", serverName, transport)
 	}
 	return nil
 }
