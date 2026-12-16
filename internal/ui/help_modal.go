@@ -40,6 +40,7 @@ const (
 
 // openHelpModal shows the help sheet.
 func (m *AppModel) openHelpModal() {
+	m.refreshSkillItems()
 	m.openSheet("◆ Help", "Chat with the agent, or type / to find a command.", helpMaxBoxW, m.helpBody)
 }
 

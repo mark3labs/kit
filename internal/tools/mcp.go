@@ -135,12 +135,13 @@ type MCPToolManager struct {
 	connectionPool    *MCPConnectionPool
 	tools             []MCPTool
 	toolMap           map[string]*toolMapping // maps prefixed tool names to their server and original name
-	prompts           []MCPPrompt             // prompts discovered from all servers
-	resources         []MCPResource           // resources discovered from all servers
-	subscriptions     map[string]string       // resource URI → server name for active subscriptions
-	mu                sync.Mutex              // protects tools, toolMap, prompts, resources during parallel loading
-	authHandler       MCPAuthHandler          // OAuth handler for remote servers (nil = no OAuth)
-	tokenStoreFactory TokenStoreFactory       // factory for creating per-server token stores (nil = default FileTokenStore)
+	skills            map[string]*remoteSkill
+	prompts           []MCPPrompt       // prompts discovered from all servers
+	resources         []MCPResource     // resources discovered from all servers
+	subscriptions     map[string]string // resource URI → server name for active subscriptions
+	mu                sync.Mutex        // protects tools, toolMap, prompts, resources during parallel loading
+	authHandler       MCPAuthHandler    // OAuth handler for remote servers (nil = no OAuth)
+	tokenStoreFactory TokenStoreFactory // factory for creating per-server token stores (nil = default FileTokenStore)
 	config            *config.Config
 	debug             bool
 	debugLogger       DebugLogger
@@ -298,6 +299,7 @@ func (m *MCPToolManager) RemoveServer(name string) error {
 		}
 	}
 
+	maps.DeleteFunc(m.skills, func(_ string, s *remoteSkill) bool { return s.skill.MCPServer == name })
 	// Remove prompts belonging to this server.
 	newPrompts := make([]MCPPrompt, 0, len(m.prompts))
 	for _, p := range m.prompts {
@@ -351,6 +353,11 @@ func (m *MCPToolManager) hasServerLocked(name string) bool {
 			return true
 		}
 	}
+	for _, s := range m.skills {
+		if s.skill.MCPServer == name {
+			return true
+		}
+	}
 	for _, prompt := range m.prompts {
 		if prompt.ServerName == name {
 			return true
@@ -398,6 +405,9 @@ func (m *MCPToolManager) LoadTools(ctx context.Context, cfg *config.Config) erro
 	if m.debugLogger == nil {
 		m.debugLogger = NewSimpleDebugLogger(cfg.Debug)
 	}
+	m.mu.Lock()
+	m.skills = nil
+	m.mu.Unlock()
 	// Close any pre-existing pool (from ensureConnectionPool or an earlier
 	// LoadTools call) before replacing it. Orphaning it would leak its
 	// health-check goroutine and any stdio MCP subprocesses it holds for
@@ -407,8 +417,11 @@ func (m *MCPToolManager) LoadTools(ctx context.Context, cfg *config.Config) erro
 			log.Warn("Failed to close previous MCP connection pool", "error", err)
 		}
 	}
-	m.connectionPool = NewMCPConnectionPool(m.poolConfig(), cfg.Debug, m.authHandler, m.tokenStoreFactory)
-	m.connectionPool.SetDebugLogger(m.debugLogger)
+	pool := NewMCPConnectionPool(m.poolConfig(), cfg.Debug, m.authHandler, m.tokenStoreFactory)
+	pool.SetDebugLogger(m.debugLogger)
+	m.mu.Lock()
+	m.connectionPool = pool
+	m.mu.Unlock()
 
 	// Load all servers in parallel. Each server connection (subprocess
 	// spawn, MCP initialize handshake, ListTools) is independent and
@@ -483,12 +496,14 @@ func (m *MCPToolManager) loadServerTools(ctx context.Context, serverName string,
 		}
 	}()
 
-	// Get tools from this server
-	listResults, err := conn.client.ListTools(ctx, mcp.ListToolsRequest{})
-	if err != nil {
-		// Handle connection error
-		m.connectionPool.HandleConnectionError(serverName, err)
-		return -1, fmt.Errorf("failed to list tools: %w", err)
+	// Skills-only servers need not implement tools/list.
+	listResults := &mcp.ListToolsResult{}
+	if !conn.skillsOnly() {
+		listResults, err = conn.client.ListTools(ctx, mcp.ListToolsRequest{})
+		if err != nil {
+			m.connectionPool.HandleConnectionError(serverName, err)
+			return -1, fmt.Errorf("failed to list tools: %w", err)
+		}
 	}
 
 	// Create name set for allowed tools
@@ -575,6 +590,13 @@ func (m *MCPToolManager) loadServerTools(ctx context.Context, serverName string,
 		})
 	}
 
+	localSkills, err := discoverSkills(ctx, serverName, serverConfig, conn)
+	if err != nil {
+		if conn.skillsOnly() {
+			return -1, fmt.Errorf("failed to list skills: %w", err)
+		}
+		log.Warn("Failed to list MCP skills", "server", serverName, "error", err)
+	}
 	// Check routing keys and merge atomically. Exact server ownership alone
 	// cannot prevent collisions when server and tool names contain "__".
 	m.mu.Lock()
@@ -584,15 +606,30 @@ func (m *MCPToolManager) loadServerTools(ctx context.Context, serverName string,
 			return -1, fmt.Errorf("MCP tool %q conflicts with server %q", key, existing.serverName)
 		}
 	}
+	if m.skills == nil {
+		m.skills = make(map[string]*remoteSkill)
+	}
+	for key, entry := range localSkills {
+		if _, exists := m.skills[key]; exists {
+			log.Warn("Skipping duplicate MCP skill", "name", key, "server", serverName)
+			continue
+		}
+		m.skills[key] = entry
+	}
 	maps.Copy(m.toolMap, localMap)
 	m.tools = append(m.tools, localTools...)
 	m.mu.Unlock()
 
 	// Also load prompts from this server (best-effort, non-blocking).
-	m.loadServerPrompts(ctx, serverName, conn)
+	init := conn.InitializeResult()
+	if init == nil || init.Capabilities.Prompts != nil {
+		m.loadServerPrompts(ctx, serverName, conn)
+	}
 
 	// Also load resources from this server (best-effort, non-blocking).
-	m.loadServerResources(ctx, serverName, conn)
+	if init == nil || init.Capabilities.Resources != nil {
+		m.loadServerResources(ctx, serverName, conn)
+	}
 
 	loaded = true
 	return len(localTools), nil
@@ -1145,7 +1182,10 @@ func (m *MCPToolManager) ReadResource(ctx context.Context, serverName, uri strin
 	}
 
 	// Process the first content item (most resources return exactly one).
-	content := result.Contents[0]
+	return decodeResource(uri, result.Contents[0])
+}
+
+func decodeResource(uri string, content mcp.ResourceContents) (*MCPResourceContent, error) {
 	switch c := content.(type) {
 	case mcp.TextResourceContents:
 		return &MCPResourceContent{
@@ -1252,6 +1292,9 @@ func (m *MCPToolManager) GetLoadedServerNames() []string {
 // proper cleanup of stdio processes, network connections, and other resources.
 // It is safe to call Close multiple times.
 func (m *MCPToolManager) Close() error {
+	m.mu.Lock()
+	m.skills = nil
+	m.mu.Unlock()
 	if m.connectionPool == nil {
 		return nil
 	}

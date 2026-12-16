@@ -130,6 +130,20 @@ The `/` autocomplete popup lists every loaded skill that is not shadowed by anot
 
 Slash-name precedence is: built-in commands, extension commands, MCP prompts (`/server:prompt`), prompt templates, then skills. A skill whose name is already taken is left out of the popup and a warning is logged, so rename one side if that happens.
 
+### MCP skills
+
+Kit discovers skills from connected MCP servers automatically. You do not
+need to run `kit skill install`. For `activate_skill`, use the exact name
+from the catalog, including the server prefix and hash suffix. For example, use
+`/docs-review-8a631612e0fb main` to run the `review` skill from the `docs` server with
+`main` as its argument. To limit discovery, set the
+[skill filters for each server](/configuration#mcp-skills).
+
+Only after activation can the model call `read_skill_resource(name, path)`
+for that skill. Use the same prefixed `name` and a relative `path` from the
+skill's static resource manifest, such as `references/guide.md`. The tool
+reads only listed text files. It cannot read binary files or unlisted paths.
+
 ### Skills CLI flags
 
 Control which skills are loaded at startup:

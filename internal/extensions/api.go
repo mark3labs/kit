@@ -1039,6 +1039,10 @@ type TreeNavigationResult struct {
 
 // Skill represents a loaded skill file with parsed YAML frontmatter.
 type Skill struct {
+	// MCPServer identifies the source of a remote skill. Its Path is empty.
+	MCPServer string
+	// MCPURI identifies the remote instructions.
+	MCPURI string
 	// Name is the human-readable identifier.
 	Name string
 	// Description summarizes what this skill provides.

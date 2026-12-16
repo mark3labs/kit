@@ -723,6 +723,11 @@ error. A successful add with no tools, including fully filtered tools, remains
 listed with `ToolCount: 0` and can be removed. Optional prompts and resources
 discovery is best-effort and does not fail the add.
 
+Kit discovers [MCP skills](/configuration#mcp-skills) automatically without
+installing them locally. Set `DisableSkills: true` in `kit.MCPServerConfig`
+to skip discovery for a server. To filter skills, set `AllowedSkills` or
+`ExcludedSkills` to a slice of server skill names without the prefix.
+
 ### In-process MCP servers
 
 Register mcp-go servers running in the same process — zero subprocess overhead:

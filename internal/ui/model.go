@@ -208,7 +208,7 @@ type AppController interface {
 type SkillItem struct {
 	Name        string // Skill name (e.g. "btca-cli").
 	Path        string // Absolute path to the skill file.
-	Source      string // "project" or "user" (global).
+	Source      string // "project", "user", or "mcp:<server>".
 	Description string // Short summary used in autocomplete and help.
 }
 
@@ -218,7 +218,7 @@ type SkillItem struct {
 type ExtensionItem struct {
 	Name   string // Extension display name (filename without .go extension).
 	Path   string // Absolute path to the extension's .go file.
-	Source string // "project" or "user" (global).
+	Source string // "project", "user", or "mcp:<server>".
 }
 
 // MCPPromptInfo describes an MCP prompt for display in the TUI (autocomplete,
@@ -508,9 +508,11 @@ type AppModelOptions struct {
 	SkillItems []SkillItem
 
 	// GetSkillItems, if non-nil, returns the current skill items.
-	// Called on ContentReloadEvent to refresh the skill list after a file
-	// watcher detects changes. May be nil if skill hot-reload is not needed.
+	// This reads the live catalog without reloading files.
 	GetSkillItems func() []SkillItem
+
+	// ReloadSkills reloads local files only on ContentReloadEvent.
+	ReloadSkills func() error
 
 	// ExtensionItems lists loaded extensions for the [Extensions] startup
 	// section. Each entry shows the filename of an extension that was
@@ -919,9 +921,8 @@ type AppModel struct {
 	// widget would otherwise be able to measure N lines and paint N+1.
 	renderEpoch int
 
-	// getSkillItems returns the current skill items. Used to refresh the
-	// skill list after content hot-reload. May be nil.
 	getSkillItems func() []SkillItem
+	reloadSkills  func() error
 
 	// extensionItems lists loaded extensions for the [Extensions] startup
 	// section (filenames only).
@@ -1347,6 +1348,7 @@ func NewAppModel(appCtrl AppController, opts AppModelOptions) *AppModel {
 	m.bare = opts.Bare
 	m.skillItems = opts.SkillItems
 	m.getSkillItems = opts.GetSkillItems
+	m.reloadSkills = opts.ReloadSkills
 	m.extensionItems = opts.ExtensionItems
 	m.getExtensionItems = opts.GetExtensionItems
 	m.mcpToolCount = opts.MCPToolCount
@@ -1406,16 +1408,6 @@ func NewAppModel(appCtrl AppController, opts AppModelOptions) *AppModel {
 		}
 	}
 
-	// Merge skills into autocomplete as /<name> commands (the agentskills.io
-	// user-explicit activation convention). Skills accept optional trailing
-	// args, so HasArgs is true — Enter populates the input with "/name "
-	// rather than auto-submitting. A skill whose name is already taken by a
-	// built-in command, extension command or prompt template is shadowed at
-	// dispatch time, so it is left out of the popup and logged.
-	if ic, ok := m.input.(*InputComponent); ok && len(opts.SkillItems) > 0 {
-		ic.commands = appendSkillCommands(ic.commands, opts.SkillItems)
-	}
-
 	// Merge MCP prompts into autocomplete as /<server>:<prompt> commands.
 	if ic, ok := m.input.(*InputComponent); ok && len(opts.MCPPrompts) > 0 {
 		for _, p := range opts.MCPPrompts {
@@ -1433,6 +1425,16 @@ func NewAppModel(appCtrl AppController, opts AppModelOptions) *AppModel {
 				HasArgs:     hasArgs,
 			})
 		}
+	}
+
+	// Merge skills into autocomplete as /<name> commands (the agentskills.io
+	// user-explicit activation convention). Skills accept optional trailing
+	// args, so HasArgs is true — Enter populates the input with "/name "
+	// rather than auto-submitting. A skill whose name is already taken by a
+	// built-in command, extension command or prompt template is shadowed at
+	// dispatch time, so it is left out of the popup and logged.
+	if ic, ok := m.input.(*InputComponent); ok && len(opts.SkillItems) > 0 {
+		ic.commands = appendSkillCommands(ic.commands, opts.SkillItems)
 	}
 
 	m.stream = NewStreamComponent(width, opts.ModelName)
@@ -1540,6 +1542,9 @@ func (m *AppModel) AddStartupMessageToScrollList() {
 		names := make([]string, len(m.skillItems))
 		for i, si := range m.skillItems {
 			names[i] = si.Name
+			if strings.HasPrefix(si.Source, "mcp:") {
+				names[i] += " (" + si.Source + ")"
+			}
 		}
 		pairs = append(pairs, [2]string{"skills", strings.Join(names, ", ")})
 	}
@@ -2140,6 +2145,7 @@ func (m *AppModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.refreshToolNames()
 		m.refreshMCPToolCount()
 		m.refreshMCPPrompts()
+		m.refreshSkillItems()
 		// Extension handlers may print, so they run off the Update goroutine.
 		m.extEvents.dispatch(m.emitMCPToolsReady)
 		return m, nil
@@ -4118,7 +4124,7 @@ func (m *AppModel) refreshPromptTemplates() {
 }
 
 // refreshSkillItems reloads skill items from the provider callback and
-// updates the autocomplete entries. Called on ContentReloadEvent.
+// updates the autocomplete entries, including an open slash popup.
 func (m *AppModel) refreshSkillItems() {
 	if m.getSkillItems == nil {
 		return
@@ -4135,6 +4141,10 @@ func (m *AppModel) refreshSkillItems() {
 			}
 		}
 		ic.commands = appendSkillCommands(kept, newItems)
+		if ic.showPopup && !ic.fileMode && !ic.argMode && !ic.emojiMode {
+			ic.filtered = FuzzyMatchCommands(ic.textarea.Value(), ic.commands)
+			ic.selected = 0
+		}
 	}
 }
 
@@ -4180,19 +4190,12 @@ func (m *AppModel) refreshExtensionItems() {
 }
 
 // formatSkillDescription returns the autocomplete description for a skill.
-// Project-local skills are tagged so the user can see where a skill came
-// from; user-level skills (the common case) are shown without a prefix. Name
-// collisions are already resolved at load time (project wins), so a bare
-// name is never ambiguous.
+// Label project and remote skills, but leave user skills unmarked.
 func formatSkillDescription(s SkillItem) string {
-	desc := s.Description
-	if s.Source == "project" {
-		if desc == "" {
-			return "(project)"
-		}
-		return "(project) " + desc
+	if s.Source == "project" || strings.HasPrefix(s.Source, "mcp:") {
+		return strings.TrimSpace("(" + s.Source + ") " + s.Description)
 	}
-	return desc
+	return s.Description
 }
 
 // refreshMCPPrompts reloads MCP prompts from the provider callback and
@@ -6857,6 +6860,11 @@ func (m *AppModel) handleKeyPress(msg tea.KeyPressMsg, cmds []tea.Cmd, previewCl
 			}
 		}
 		if !intercepted {
+			// Runtime MCP changes need not send a startup event. Read the
+			// live catalog when the user starts a new slash query.
+			if msg.Text == "/" {
+				m.refreshSkillItems()
+			}
 			updated, cmd := m.input.Update(msg)
 			m.input, _ = updated.(inputComponentIface)
 			cmds = append(cmds, cmd)
@@ -7508,6 +7516,11 @@ func (m *AppModel) handleAppMessage(msg tea.Msg, cmds []tea.Cmd) (tea.Model, tea
 	case app.ContentReloadEvent:
 		// Prompt templates or skills changed on disk — refresh from providers.
 		m.refreshPromptTemplates()
+		if m.reloadSkills != nil {
+			if err := m.reloadSkills(); err != nil {
+				log.Warn("failed to reload skills", "err", err)
+			}
+		}
 		m.refreshSkillItems()
 		m.notify("", "Prompts and skills reloaded.")
 

@@ -355,6 +355,11 @@ mcpServers:
     tasksMode: always  # async task execution — see MCP Tasks below
 ```
 
+Kit automatically discovers skills from connected MCP servers. It adds the
+server name as a prefix to each skill name but does not install the skills
+locally. Use `disableSkills`, `allowedSkills`, or `excludedSkills` to control
+[skill discovery for each server](www/pages/configuration.md#mcp-skills).
+
 ## CLI Reference
 
 ### Global Flags

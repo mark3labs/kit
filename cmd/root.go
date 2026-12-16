@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/colorprofile"
@@ -1156,11 +1157,11 @@ func runNormalMode(ctx context.Context) error {
 	// kit.New (which needs the OnMCPServerLoaded callback) and app.New
 	// (which is needed by the callback to send events to the TUI). The
 	// closure captures the variable; it is assigned after app.New below.
-	var appInstancePtr *app.App
+	var appInstancePtr atomic.Pointer[app.App]
 	cliAuthHandler := newCLIMCPAuthHandler()
 	kitOpts, err := buildKitOptions(mcpConfig, cliAuthHandler, func(serverName string, toolCount int, err error) {
-		if appInstancePtr != nil {
-			appInstancePtr.NotifyMCPServerLoaded(serverName, toolCount, err)
+		if instance := appInstancePtr.Load(); instance != nil {
+			instance.NotifyMCPServerLoaded(serverName, toolCount, err)
 		}
 	})
 	if err != nil {
@@ -1184,7 +1185,7 @@ func runNormalMode(ctx context.Context) error {
 	}
 
 	appInstance, usageTracker := newRunApp(kitInstance, cli, mcpConfig, modelName, serverNames, toolNames)
-	appInstancePtr = appInstance // Wire up the MCP server loaded callback.
+	appInstancePtr.Store(appInstance) // Wire up the MCP server loaded callback.
 	defer appInstance.Close()
 
 	// Wire OAuth handler to route messages through the TUI once it's running.
@@ -1504,6 +1505,7 @@ func runInteractiveModeBubbleTea(_ context.Context, deps runModeDeps) error {
 		Bare:                     snap.bare,
 		SkillItems:               snap.skillItems,
 		GetSkillItems:            prov.getSkillItems,
+		ReloadSkills:             prov.reloadSkills,
 		ExtensionItems:           snap.extensionItems,
 		GetExtensionItems:        prov.getExtensionItems,
 		StartupExtensionMessages: snap.startupExtensionMessages,

@@ -1,6 +1,7 @@
 package kit
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -54,7 +55,10 @@ func TestExpandSkillCommand_SlashName(t *testing.T) {
 	k := &Kit{}
 	k.skills = []*skills.Skill{{Name: "pdf", Description: "d", Path: path, DisableModelInvocation: true}}
 
-	got := k.expandSkillCommand("/pdf extract the tables")
+	got, err := k.expandSkillCommand(context.Background(), "/pdf extract the tables")
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, want := range []string{
 		`<skill_content name="pdf" location="` + path + `">`,
 		"# PDF body",
@@ -70,13 +74,13 @@ func TestExpandSkillCommand_SlashName(t *testing.T) {
 	}
 
 	// No args: nothing appended after the closing tag.
-	if got := k.expandSkillCommand("/pdf"); !strings.HasSuffix(got, "</skill_content>") {
+	if got, err := k.expandSkillCommand(context.Background(), "/pdf"); err != nil || !strings.HasSuffix(got, "</skill_content>") {
 		t.Errorf("expected no trailing args, got:\n%s", got)
 	}
 
 	// Unknown names and non-slash text pass through untouched.
 	for _, in := range []string{"/nope", "/skill:pdf", "plain prompt", "/"} {
-		if got := k.expandSkillCommand(in); got != in {
+		if got, err := k.expandSkillCommand(context.Background(), in); err != nil || got != in {
 			t.Errorf("expandSkillCommand(%q) = %q; want unchanged", in, got)
 		}
 	}
