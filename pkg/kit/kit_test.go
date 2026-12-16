@@ -580,11 +580,12 @@ exclude-core-tools:
 			t.Fatalf("failed to write config: %v", err)
 		}
 		host, err := kit.New(ctx, &kit.Options{
-			Model:      "anthropic/claude-sonnet-4-5-20250929",
-			Quiet:      true,
-			NoSession:  true,
-			NoSkills:   true, // Keep core-tool assertions independent of local skill discovery.
-			ConfigFile: cfgFile,
+			Model:        "anthropic/claude-sonnet-4-5-20250929",
+			Quiet:        true,
+			NoSession:    true,
+			NoExtensions: true,
+			NoSkills:     true, // Keep core-tool assertions independent of local skill discovery.
+			ConfigFile:   cfgFile,
 		})
 		if err != nil {
 			if err.Error() != "cannot use both include-core-tools and exclude-core-tools options" {
@@ -607,11 +608,12 @@ exclude-core-tools:
 			t.Fatalf("failed to write config: %v", err)
 		}
 		host, err := kit.New(ctx, &kit.Options{
-			Model:      "anthropic/claude-sonnet-4-5-20250929",
-			Quiet:      true,
-			NoSession:  true,
-			NoSkills:   true, // Keep core-tool assertions independent of local skill discovery.
-			ConfigFile: cfgFile,
+			Model:        "anthropic/claude-sonnet-4-5-20250929",
+			Quiet:        true,
+			NoSession:    true,
+			NoExtensions: true,
+			NoSkills:     true, // Keep core-tool assertions independent of local skill discovery.
+			ConfigFile:   cfgFile,
 		})
 		if err != nil {
 			t.Fatalf("kit.New failed: %v", err)
@@ -634,11 +636,12 @@ exclude-core-tools:
 			t.Fatalf("failed to write config: %v", err)
 		}
 		host, err := kit.New(ctx, &kit.Options{
-			Model:      "anthropic/claude-sonnet-4-5-20250929",
-			Quiet:      true,
-			NoSession:  true,
-			NoSkills:   true, // Keep core-tool assertions independent of local skill discovery.
-			ConfigFile: cfgFile,
+			Model:        "anthropic/claude-sonnet-4-5-20250929",
+			Quiet:        true,
+			NoSession:    true,
+			NoExtensions: true,
+			NoSkills:     true, // Keep core-tool assertions independent of local skill discovery.
+			ConfigFile:   cfgFile,
 		})
 		if err != nil {
 			t.Fatalf("kit.New failed: %v", err)

@@ -95,7 +95,7 @@ func TestForcedResponsesUnsupportedEffortIsExplicit(t *testing.T) {
 
 // TestInvalidGradedEffortFailsBeforeIO verifies validation precedes credentials and I/O.
 func TestInvalidGradedEffortFailsBeforeIO(t *testing.T) {
-	_, err := CreateProvider(context.Background(), &ProviderConfig{ModelString: "openai/o3", ThinkingLevel: "typo", ConfigStore: viper.New()})
+	_, err := CreateProvider(context.Background(), &ProviderConfig{ModelString: "openai/gpt-5.4", ThinkingLevel: "typo", ConfigStore: viper.New()})
 	if err == nil || !strings.Contains(err.Error(), "does not support thinking level") {
 		t.Fatalf("got %v", err)
 	}

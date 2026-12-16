@@ -73,9 +73,6 @@ var modelAliases = map[string]string{
 	"claude-4-opus-latest":   "claude-opus-4-6",
 	"claude-4-sonnet-latest": "claude-sonnet-4-6",
 	"claude-4-haiku-latest":  "claude-haiku-4-5",
-	// Anthropic retired this model, but aggregator providers still publish
-	// it, so the alias remains useful when addressing those providers.
-	"claude-3-7-sonnet-latest": "claude-3-7-sonnet-20250219",
 
 	// OpenAI aliases
 	"gpt-5-latest":      "gpt-5.4",
@@ -92,7 +89,6 @@ var modelAliases = map[string]string{
 	"gemini-pro-latest": "gemini-2.5-pro",
 	"gemini-flash":      "gemini-2.5-flash",
 	"gemini-pro":        "gemini-2.5-pro",
-	"gemini-2-flash":    "gemini-2.0-flash",
 	"gemini-2-pro":      "gemini-2.5-pro",
 }
 

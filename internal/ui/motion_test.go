@@ -879,8 +879,12 @@ func TestNotifyReturnsItsTimerFromUpdate(t *testing.T) {
 	if m.fxState().pending != nil {
 		t.Fatal("the command of the toast is still kept after Update returned it")
 	}
-	if _, cmd := m.Update(noopMsg{}); cmd != nil {
-		t.Fatal("a later Update returned the command of the toast again")
+	// The layout can request another frame, but not another toast timer.
+	_, next := m.Update(noopMsg{})
+	for _, msg := range flattenCmd(next) {
+		if _, ok := msg.(toastExpiredMsg); ok {
+			t.Fatal("a later Update returned the command of the toast again")
+		}
 	}
 }
 

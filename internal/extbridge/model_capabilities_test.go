@@ -9,7 +9,7 @@ import (
 
 // testModel is a first-party model that is always present in the bundled
 // registry and carries published pricing.
-const testModel = "anthropic/claude-sonnet-4-5-20250929"
+const testModel = "anthropic/claude-sonnet-4-6"
 
 // newTestKit builds a Kit for bridge tests.
 //
@@ -59,8 +59,8 @@ func TestBaseContext_GetModelCapabilitiesResolvesActiveModel(t *testing.T) {
 	if caps.Provider != "anthropic" {
 		t.Errorf("Provider = %q; want %q", caps.Provider, "anthropic")
 	}
-	if caps.ModelID != "claude-sonnet-4-5-20250929" {
-		t.Errorf("ModelID = %q; want %q", caps.ModelID, "claude-sonnet-4-5-20250929")
+	if caps.ModelID != "claude-sonnet-4-6" {
+		t.Errorf("ModelID = %q; want %q", caps.ModelID, "claude-sonnet-4-6")
 	}
 	if caps.ContextLimit <= 0 {
 		t.Errorf("ContextLimit = %d; want a positive limit from the registry", caps.ContextLimit)
@@ -114,7 +114,7 @@ func TestBaseContext_CurrentModelFollowsSwitch(t *testing.T) {
 		}
 	}
 
-	check("at the start", "anthropic", "claude-sonnet-4-5-20250929")
+	check("at the start", "anthropic", "claude-sonnet-4-6")
 	// The key from newTestKit is bound to the provider of the startup model.
 	// The new provider takes its key from the environment. The dummy value
 	// lets the provider construct; the test sends no request.
