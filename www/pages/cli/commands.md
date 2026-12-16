@@ -134,8 +134,8 @@ Slash-name precedence is: built-in commands, extension commands, MCP prompts (`/
 
 Kit discovers skills from connected MCP servers automatically. You do not
 need to run `kit skill install`. For `activate_skill`, use the exact name
-from the catalog, including the server prefix. For example, use
-`/docs-review main` to run the `review` skill from the `docs` server with
+from the catalog, including the server prefix and hash suffix. For example, use
+`/docs-review-8a631612e0fb main` to run the `review` skill from the `docs` server with
 `main` as its argument. To limit discovery, set the
 [skill filters for each server](/configuration#mcp-skills).
 

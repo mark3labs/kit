@@ -127,6 +127,9 @@ func (m *Kit) resolveSkill(ctx context.Context, s *Skill) (*Skill, error) {
 		return nil, fmt.Errorf("parse skill URI: %w", err)
 	}
 	original.Name = path.Base(path.Dir(uri.Path))
+	if original.Name == "/" {
+		original.Name = uri.Host
+	}
 	loaded, err := skills.ParseRemoteSkill(original, data)
 	if err != nil {
 		return nil, err

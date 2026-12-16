@@ -70,19 +70,16 @@ func discoverSkills(ctx context.Context, server string, cfg config.MCPServerConf
 	return result, nil
 }
 
-// Keep the public alias within the skill name limit. Preserve a hash when
-// truncation is necessary so long names stay distinct.
+// Hash the original pair before normalization and truncation. The separator
+// cannot occur in a validated skill name.
 func skillAlias(server, name string) string {
 	prefix := strings.Join(strings.FieldsFunc(strings.ToLower(server), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsNumber(r) }), "-")
 	if prefix == "" {
 		prefix = "mcp"
 	}
 	alias := []rune(prefix + "-" + name)
-	if len(alias) <= 64 {
-		return string(alias)
-	}
-	digest := sha256.Sum256([]byte(string(alias)))
-	return fmt.Sprintf("%s-%x", strings.TrimRight(string(alias[:51]), "-"), digest[:6])
+	digest := sha256.Sum256([]byte(server + "\x00" + name))
+	return fmt.Sprintf("%s-%x", strings.TrimRight(string(alias[:min(51, len(alias))]), "-"), digest[:6])
 }
 
 const maxSkillFileSize = 1 << 20

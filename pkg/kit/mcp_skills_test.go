@@ -15,7 +15,22 @@ import (
 )
 
 func TestMCPSkillLifecycle(t *testing.T) {
-	const root = "skill://example/review/"
+	for _, root := range []string{"skill://review/", "skill://example/review/"} {
+		t.Run(root, func(t *testing.T) { testMCPSkillLifecycle(t, root) })
+	}
+}
+
+func TestIndependentSkillOverrides(t *testing.T) {
+	for _, name := range []string{"activate_skill", "read_skill_resource"} {
+		override := NewTool(name, "override", func(context.Context, struct{}) (ToolOutput, error) { return ToolOutput{}, nil })
+		got := withSkillTool([]Tool{override}, nil, func() *Kit { return nil }, false, true)
+		if len(got) != 2 || got[0] != override || got[1].Info().Name == name {
+			t.Fatalf("wrong tools for %s: %v", name, got)
+		}
+	}
+}
+
+func testMCPSkillLifecycle(t *testing.T, root string) {
 	const body = "---\nname: review\ndescription: Review changes\n---\nCheck tests first."
 	const file = "references/check.md"
 	contents := map[string]string{root + "SKILL.md": body, root + file: "Run the suite."}
@@ -86,7 +101,7 @@ func TestMCPSkillLifecycle(t *testing.T) {
 	if err := host.WaitForMCPTools(); err != nil {
 		t.Fatal(err)
 	}
-	const name = "docs-review"
+	const name = "docs-review-8a631612e0fb"
 	if !strings.Contains(host.GetSystemPrompt(), name) || reads.Load() != 0 {
 		t.Fatalf("discovery: %v, reads: %d", host.GetSkills(), reads.Load())
 	}

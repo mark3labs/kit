@@ -519,9 +519,13 @@ func resolveMCPConfig(v *viper.Viper, opts *Options) (*config.Config, error) {
 // Request composition omits empty definitions unless opted in. A caller-supplied tool wins.
 // liveKit returns nil until construction completes.
 func withSkillTool(extraTools []Tool, loadedSkills []*Skill, liveKit func() *Kit, keepEmpty, remote bool) []Tool {
+	var hasActivation, hasReader bool
 	for _, t := range extraTools {
-		if t.Info().Name == "activate_skill" {
-			return extraTools
+		switch t.Info().Name {
+		case "activate_skill":
+			hasActivation = true
+		case "read_skill_resource":
+			hasReader = true
 		}
 	}
 
@@ -536,16 +540,12 @@ func withSkillTool(extraTools []Tool, loadedSkills []*Skill, liveKit func() *Kit
 	read := func(ctx context.Context, s *Skill, path string) ([]byte, error) {
 		return liveKit().readRemoteResource(ctx, s, path)
 	}
-	extraTools = append(extraTools, skilltool.NewRemote(provider, resolve, read, keepEmpty))
-	if !remote {
-		return extraTools
+	if !hasActivation {
+		extraTools = append(extraTools, skilltool.NewRemote(provider, resolve, read, keepEmpty))
 	}
-	for _, t := range extraTools {
-		if t.Info().Name == "read_skill_resource" {
-			return extraTools
-		}
+	if remote && !hasReader {
+		extraTools = append(extraTools, skilltool.NewResourceTool(provider, read))
 	}
-	extraTools = append(extraTools, skilltool.NewResourceTool(provider, read))
 	return extraTools
 }
 

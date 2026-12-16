@@ -71,7 +71,7 @@ func NewResourceTool(provider SkillProvider, read func(context.Context, *skills.
 func (t *activateSkillTool) Snapshot() fantasy.AgentTool {
 	selected := make(map[string]*skills.Skill)
 	for _, s := range t.provider() {
-		if s != nil && !s.DisableModelInvocation && (!t.resource || (s.IsRemote() && len(s.MCPFiles) > 0)) {
+		if s != nil && t.eligible(s) {
 			selected[s.Name] = skills.Clone(s)
 		}
 	}
@@ -99,6 +99,13 @@ func (t *activateSkillTool) Snapshot() fantasy.AgentTool {
 		snapshot.info = fantasy.ToolInfo{Name: "read_skill_resource", Description: "Read a listed text file from an activated MCP skill.", Parameters: map[string]any{"name": parameter, "path": map[string]any{"type": "string", "description": "Relative path from <skill_resources>."}}, Required: []string{"name", "path"}}
 	}
 	return &snapshot
+}
+
+func (t *activateSkillTool) eligible(s *skills.Skill) bool {
+	if t.resource {
+		return s.IsRemote() && len(s.MCPFiles) > 0
+	}
+	return !s.DisableModelInvocation
 }
 
 func fingerprint(s *skills.Skill) [32]byte {
@@ -131,7 +138,7 @@ func (t *activateSkillTool) Run(ctx context.Context, call fantasy.ToolCall) (fan
 	selected := t.selected[name]
 	var current *skills.Skill
 	for _, s := range t.provider() {
-		if s != nil && s.Name == name && !s.DisableModelInvocation {
+		if s != nil && s.Name == name && t.eligible(s) {
 			current = s
 			break
 		}

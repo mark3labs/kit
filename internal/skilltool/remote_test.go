@@ -46,10 +46,16 @@ func TestRemoteSkillTools(t *testing.T) {
 	for _, path := range []string{"../bad", "SKILL.md", "missing"} {
 		run(resources, strings.Replace(resource, "ref.md", path, 1), "listed")
 	}
+	s.DisableModelInvocation = true
+	if tool.(*activateSkillTool).Snapshot() != nil {
+		t.Fatal("disabled activation exposed")
+	}
+	run(NewResourceTool(provider, read), resource, "text:ref.md")
+	s.DisableModelInvocation = false
 	s.MCPVersion = "2"
 	run(resources, resource, "fresh request")
 	run(tool, activate, "Instructions")
-	if reads != 2 || s.Content != "" {
+	if reads != 3 || s.Content != "" {
 		t.Fatalf("reads=%d, content=%s", reads, s.Content)
 	}
 }

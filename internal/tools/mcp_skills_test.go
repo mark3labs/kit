@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -58,7 +59,7 @@ func TestMCPSkillsLifecycle(t *testing.T) {
 		t.Fatalf("catalog: %v, reads: %d", got, c.reads)
 	}
 	s := got[0]
-	if s.Name != "docs-guide" || s.MCPServer != "docs" || s.MCPURI != c.entry.URI || s.MCPVersion == "" || s.Path != "" || !s.NoHostIO || !slices.Equal(s.MCPFiles, []string{"references/help.md"}) {
+	if s.Name != skillAlias("docs", "guide") || s.MCPServer != "docs" || s.MCPURI != c.entry.URI || s.MCPVersion == "" || s.Path != "" || !s.NoHostIO || !slices.Equal(s.MCPFiles, []string{"references/help.md"}) {
 		t.Fatalf("skill: %+v", s)
 	}
 	s.MCPFiles[0] = "other"
@@ -92,6 +93,17 @@ func TestMCPSkillsLifecycle(t *testing.T) {
 		t.Fatal("read after removal")
 	}
 }
+func TestSkillAliasDistinctPairs(t *testing.T) {
+	seen := map[string]bool{}
+	for _, pair := range [][2]string{{"docs", "guide"}, {"docs!", "guide"}, {"a-b", "c"}, {"a", "b-c"}, {strings.Repeat("長", 65), "guide"}} {
+		alias := skillAlias(pair[0], pair[1])
+		if seen[alias] || len([]rune(alias)) > 64 {
+			t.Fatalf("invalid or duplicate alias %q", alias)
+		}
+		seen[alias] = true
+	}
+}
+
 func TestMCPSkillsFilters(t *testing.T) {
 	for _, cfg := range []config.MCPServerConfig{{DisableSkills: true}, {AllowedSkills: []string{"other"}}, {ExcludedSkills: []string{"guide"}}} {
 		m := lifecycleManager(t)
