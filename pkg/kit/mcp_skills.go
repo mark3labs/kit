@@ -161,8 +161,15 @@ func (m *Kit) ReadSkillResource(ctx context.Context, name, file string) ([]byte,
 	if err != nil {
 		return nil, fmt.Errorf("open skill directory: %w", err)
 	}
-	defer root.Close()
-	return root.ReadFile(filepath.FromSlash(file))
+	data, readErr := root.ReadFile(filepath.FromSlash(file))
+	closeErr := root.Close()
+	if readErr != nil {
+		return nil, fmt.Errorf("read skill resource: %w", readErr)
+	}
+	if closeErr != nil {
+		return nil, fmt.Errorf("close skill directory: %w", closeErr)
+	}
+	return data, nil
 }
 
 func (m *Kit) readRemoteResource(ctx context.Context, s *Skill, file string) ([]byte, error) {

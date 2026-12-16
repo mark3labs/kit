@@ -78,7 +78,11 @@ func TestMCPSkillLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer host.Close()
+	defer func() {
+		if err := host.Close(); err != nil {
+			t.Errorf("close host: %v", err)
+		}
+	}()
 	if err := host.WaitForMCPTools(); err != nil {
 		t.Fatal(err)
 	}
