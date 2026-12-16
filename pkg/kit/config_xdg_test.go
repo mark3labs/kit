@@ -81,8 +81,8 @@ func TestXDGExtensionOrder(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if got := findConfigFileWithBase(filepath.Join(root, "kit"), "kit"); got != "" {
-		t.Fatalf("selected directory %q", got)
+	if got, err := findConfigFileWithBase(filepath.Join(root, "kit"), "kit"); err != nil || got != "" {
+		t.Fatalf("selected directory %q, error %v", got, err)
 	}
 }
 
@@ -242,6 +242,26 @@ func TestXDGBrokenLayer(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A symlink loop produces a deterministic Stat error even when tests run as
+// root, unlike a permissions fixture. It must not trigger template creation.
+func TestXDGDiscoveryError(t *testing.T) {
+	home := isolateHome(t)
+	dir := filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "kit")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "kit.json")
+	if err := os.Symlink("kit.json", path); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	if err := initConfig(viper.New(), "", false, false, true); err == nil {
+		t.Fatal("filesystem error treated as missing XDG config")
+	}
+	if _, err := os.Stat(filepath.Join(home, ".kit.yml")); !os.IsNotExist(err) {
+		t.Fatalf("legacy template created after discovery error: %v", err)
 	}
 }
 

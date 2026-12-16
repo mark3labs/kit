@@ -112,6 +112,7 @@ func newIsolatedTestEnv(t *testing.T) {
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
 	t.Setenv("XDG_DATA_HOME", filepath.Join(home, ".local", "share"))
+	clearKitEnv(t)
 	writeXDGConfig(t, filepath.Join(home, ".config"), "yml", "temperature: 0.456\n")
 	if err := os.WriteFile(filepath.Join(home, ".kit.yml"), []byte("temperature: 0.123\n"), 0o644); err != nil {
 		t.Fatal(err)

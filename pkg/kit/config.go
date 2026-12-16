@@ -143,7 +143,10 @@ func initConfig(v *viper.Viper, configFile string, debug, bare, createDefault bo
 	if err != nil {
 		return fmt.Errorf("error finding home directory: %w", err)
 	}
-	xdgPath := findConfigFileWithBase(xdgConfigDir(home), "kit")
+	xdgPath, err := findConfigFileWithBase(xdgConfigDir(home), "kit")
+	if err != nil {
+		return err
+	}
 
 	// Keep the legacy first-run template, but do not create a redundant
 	// global file when the user already has an XDG config.
@@ -201,7 +204,9 @@ var configExts = []string{"json", "yaml", "yml"}
 // findConfigFile returns the absolute path of the first existing
 // .kit.{json,yaml,yml} file in dir, or "" when the directory holds none.
 func findConfigFile(dir string) string {
-	return findConfigFileWithBase(dir, ".kit")
+	// Preserve legacy discovery's treatment of inaccessible candidates.
+	path, _ := findConfigFileWithBase(dir, ".kit")
+	return path
 }
 
 // xdgConfigDir uses the same XDG-style fallback on every platform.
@@ -213,17 +218,26 @@ func xdgConfigDir(home string) string {
 }
 
 // findConfigFileWithBase probes supported extensions for basename in dir.
-func findConfigFileWithBase(dir, basename string) string {
+func findConfigFileWithBase(dir, basename string) (string, error) {
 	for _, ext := range configExts {
 		p := filepath.Join(dir, basename+"."+ext)
-		if st, err := os.Stat(p); err == nil && !st.IsDir() {
-			if abs, err := filepath.Abs(p); err == nil {
-				return abs
-			}
-			return p
+		st, err := os.Stat(p)
+		if os.IsNotExist(err) {
+			continue
 		}
+		if err != nil {
+			return "", fmt.Errorf("error inspecting config file %q: %w", p, err)
+		}
+		if st.IsDir() {
+			continue
+		}
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			return "", fmt.Errorf("error resolving config file %q: %w", p, err)
+		}
+		return abs, nil
 	}
-	return ""
+	return "", nil
 }
 
 // sameFile reports whether two config paths point at the same file.
