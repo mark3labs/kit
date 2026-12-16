@@ -143,7 +143,7 @@ func initConfig(v *viper.Viper, configFile string, debug, bare, createDefault bo
 	if err != nil {
 		return fmt.Errorf("error finding home directory: %w", err)
 	}
-	xdgPath, err := findConfigFileWithBase(xdgConfigDir(home), "kit")
+	xdgPath, err := findConfigFileWithBase(xdgConfigDir(home), "kit", true)
 	if err != nil {
 		return err
 	}
@@ -205,7 +205,7 @@ var configExts = []string{"json", "yaml", "yml"}
 // .kit.{json,yaml,yml} file in dir, or "" when the directory holds none.
 func findConfigFile(dir string) string {
 	// Preserve legacy discovery's treatment of inaccessible candidates.
-	path, _ := findConfigFileWithBase(dir, ".kit")
+	path, _ := findConfigFileWithBase(dir, ".kit", false)
 	return path
 }
 
@@ -218,11 +218,12 @@ func xdgConfigDir(home string) string {
 }
 
 // findConfigFileWithBase probes supported extensions for basename in dir.
-func findConfigFileWithBase(dir, basename string) (string, error) {
+// strict reports filesystem failures; legacy discovery skips failed candidates.
+func findConfigFileWithBase(dir, basename string, strict bool) (string, error) {
 	for _, ext := range configExts {
 		p := filepath.Join(dir, basename+"."+ext)
 		st, err := os.Stat(p)
-		if os.IsNotExist(err) {
+		if os.IsNotExist(err) || (err != nil && !strict) {
 			continue
 		}
 		if err != nil {
@@ -233,6 +234,9 @@ func findConfigFileWithBase(dir, basename string) (string, error) {
 		}
 		abs, err := filepath.Abs(p)
 		if err != nil {
+			if !strict {
+				return p, nil
+			}
 			return "", fmt.Errorf("error resolving config file %q: %w", p, err)
 		}
 		return abs, nil

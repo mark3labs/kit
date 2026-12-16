@@ -81,7 +81,7 @@ func TestXDGExtensionOrder(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if got, err := findConfigFileWithBase(filepath.Join(root, "kit"), "kit"); err != nil || got != "" {
+	if got, err := findConfigFileWithBase(filepath.Join(root, "kit"), "kit", true); err != nil || got != "" {
 		t.Fatalf("selected directory %q, error %v", got, err)
 	}
 }
@@ -262,6 +262,20 @@ func TestXDGDiscoveryError(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(home, ".kit.yml")); !os.IsNotExist(err) {
 		t.Fatalf("legacy template created after discovery error: %v", err)
+	}
+}
+
+func TestLegacyDiscoverySkipsStatErrors(t *testing.T) {
+	home := isolateHome(t)
+	want := writeConfigFile(t, home, "model: legacy/model\n")
+	if err := os.Symlink(".kit.json", filepath.Join(home, ".kit.json")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	if got := findConfigFile(home); got != want {
+		t.Fatalf("legacy config = %q; want %q", got, want)
+	}
+	if got := initConfigIsolated(t).GetString("model"); got != "legacy/model" {
+		t.Fatalf("model = %q; want legacy/model", got)
 	}
 }
 
