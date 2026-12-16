@@ -730,6 +730,10 @@ Removing an absent server (including one removed by this rollback) returns an
 error. A successful add with no tools, including fully filtered tools, remains
 listed with <code>ToolCount: 0</code> and can be removed. Optional prompts and resources
 discovery is best-effort and does not fail the add.</p>
+<p>Kit discovers <a href="/configuration#mcp-skills">MCP skills</a> automatically without
+installing them locally. Set <code>DisableSkills: true</code> in <code>kit.MCPServerConfig</code>
+to skip discovery for a server. To filter skills, set <code>AllowedSkills</code> or
+<code>ExcludedSkills</code> to a slice of server skill names without the prefix.</p>
 <h3 id="in-process-mcp-servers"><a class="heading-anchor" aria-hidden="" tabindex="-1" href="#in-process-mcp-servers"><span class="icon icon-link"></span></a>In-process MCP servers</h3>
 <p>Register mcp-go servers running in the same process — zero subprocess overhead:</p>
 <pre class="shiki shiki-themes github-light github-dark" style="background-color:#fff;--shiki-dark-bg:#24292e;color:#24292e;--shiki-dark:#e1e4e8" tabindex="0"><code><span class="line"><span style="color:#D73A49;--shiki-dark:#F97583">import</span><span style="color:#24292E;--shiki-dark:#E1E4E8"> (</span></span>
@@ -1786,6 +1790,11 @@ Removing an absent server (including one removed by this rollback) returns an
 error. A successful add with no tools, including fully filtered tools, remains
 listed with \`ToolCount: 0\` and can be removed. Optional prompts and resources
 discovery is best-effort and does not fail the add.
+
+Kit discovers [MCP skills](/configuration#mcp-skills) automatically without
+installing them locally. Set \`DisableSkills: true\` in \`kit.MCPServerConfig\`
+to skip discovery for a server. To filter skills, set \`AllowedSkills\` or
+\`ExcludedSkills\` to a slice of server skill names without the prefix.
 
 ### In-process MCP servers
 

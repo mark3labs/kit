@@ -6,7 +6,7 @@
 <title>SDK API Reference | Kit</title>
 <meta name="description" content="A task-based index of the public Kit Go SDK.">
 <link rel="stylesheet" href="/assets/index-D6d1s1_d.css">
-<script type="module" src="/assets/index-BwWk2JSd.js"></script>
+<script type="module" src="/assets/index-DOULQOWS.js"></script>
 <link rel="canonical" href="https://go-kit.dev/sdk/api-reference" />
 <meta name="theme-color" content="#e03030" />
 <meta property="og:type" content="article" />
@@ -503,6 +503,8 @@ Custom decision providers (an application-supplied `DecisionModel`):
 - [`Kit.GetModelInfo`](https://pkg.go.dev/github.com/mark3labs/kit/pkg/kit#Kit.GetModelInfo) — GetModelInfo returns detailed information about the current model (capabilities, pricing, limits).
 - [`Kit.GetModelString`](https://pkg.go.dev/github.com/mark3labs/kit/pkg/kit#Kit.GetModelString) — GetModelString returns the current model string identifier (e.g., "anthropic/claude-sonnet-4-5-20250929" or "openai/gpt-4") being used by the agent.
 - [`Kit.GetSkills`](https://pkg.go.dev/github.com/mark3labs/kit/pkg/kit#Kit.GetSkills) — GetSkills returns the skills currently active on this Kit instance.
+- [`Kit.ReadSkillResource`](https://pkg.go.dev/github.com/mark3labs/kit/pkg/kit#Kit.ReadSkillResource) — ReadSkillResource reads a listed supporting file.
+- [`Kit.ResolveSkill`](https://pkg.go.dev/github.com/mark3labs/kit/pkg/kit#Kit.ResolveSkill) — ResolveSkill loads a registered skill by its catalogue name.
 - [`Kit.GetStructuredMessages`](https://pkg.go.dev/github.com/mark3labs/kit/pkg/kit#Kit.GetStructuredMessages) — GetStructuredMessages returns the conversation messages on the current branch with full typed content parts.
 - [`Kit.GetSystemPromptSource`](https://pkg.go.dev/github.com/mark3labs/kit/pkg/kit#Kit.GetSystemPromptSource) — GetSystemPromptSource returns the raw configured value — a file path or inline text — when HasCustomSystemPrompt is true; returns an empty string when the built-in default prompt is active.
 - [`Kit.GetSystemPrompt`](https://pkg.go.dev/github.com/mark3labs/kit/pkg/kit#Kit.GetSystemPrompt) — GetSystemPrompt returns the system prompt the agent sends to the model.

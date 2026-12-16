@@ -6,7 +6,7 @@
 <title>Commands | Kit</title>
 <meta name="description" content="Complete reference for all Kit CLI subcommands.">
 <link rel="stylesheet" href="/assets/index-D6d1s1_d.css">
-<script type="module" src="/assets/index-BwWk2JSd.js"></script>
+<script type="module" src="/assets/index-DOULQOWS.js"></script>
 <link rel="canonical" href="https://go-kit.dev/cli/commands" />
 <meta name="theme-color" content="#e03030" />
 <meta property="og:type" content="article" />
@@ -154,6 +154,20 @@ To activate a skill yourself, type its name as a slash command, optionally follo
 The `/` autocomplete popup lists every loaded skill that is not shadowed by another slash command (see precedence below) with a `[skill]` badge next to it — hidden-from-model skills included, since hiding only affects the model-facing catalog (prompt templates show `[prompt]`, extension commands `[ext]`, MCP prompts `[mcp]`). Kit wraps the skill body in a `<skill_content>` block, appends your text, and sends it as the turn. Activated skill content is protected from `/compact` pruning.
 
 Slash-name precedence is: built-in commands, extension commands, MCP prompts (`/server:prompt`), prompt templates, then skills. A skill whose name is already taken is left out of the popup and a warning is logged, so rename one side if that happens.
+
+### MCP skills
+
+Kit discovers skills from connected MCP servers automatically. You do not
+need to run `kit skill install`. For `activate_skill`, use the exact name
+from the catalog, including the server prefix and hash suffix. For example, use
+`/docs-review-8a631612e0fb main` to run the `review` skill from the `docs` server with
+`main` as its argument. To limit discovery, set the
+[skill filters for each server](/configuration#mcp-skills).
+
+Only after activation can the model call `read_skill_resource(name, path)`
+for that skill. Use the same prefixed `name` and a relative `path` from the
+skill's static resource manifest, such as `references/guide.md`. The tool
+reads only listed text files. It cannot read binary files or unlisted paths.
 
 ### Skills CLI flags
 

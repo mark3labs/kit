@@ -136,6 +136,7 @@
         "Installing extensions from git",
         "Skills",
         "Activating skills",
+        "MCP skills",
         "Skills CLI flags",
         "Skill frontmatter",
         "Project trust prompt",
@@ -157,7 +158,7 @@
         "Remote sessions"
       ],
       "tags": [],
-      "wordCount": 4677
+      "wordCount": 4787
     },
     {
       "id": "cli/flags",
@@ -192,6 +193,7 @@
         "Environment variables",
         "MCP server configuration",
         "MCP server fields",
+        "MCP skills",
         "MCP tasks (long-running tools)",
         "Provider overrides",
         "Provider override fields",
@@ -204,7 +206,7 @@
         "Preferences persistence"
       ],
       "tags": [],
-      "wordCount": 2442
+      "wordCount": 2608
     },
     {
       "id": "development",
@@ -467,7 +469,7 @@
         "Background jobs"
       ],
       "tags": [],
-      "wordCount": 10423
+      "wordCount": 10444
     },
     {
       "id": "sdk/authentication",
@@ -599,7 +601,7 @@
         "In-process subagents"
       ],
       "tags": [],
-      "wordCount": 5577
+      "wordCount": 5614
     },
     {
       "id": "sdk/sessions",

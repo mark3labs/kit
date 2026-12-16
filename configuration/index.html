@@ -6,7 +6,7 @@
 <title>Configuration | Kit</title>
 <meta name="description" content="Configure Kit using config files, environment variables, and CLI flags.">
 <link rel="stylesheet" href="/assets/index-D6d1s1_d.css">
-<script type="module" src="/assets/index-BwWk2JSd.js"></script>
+<script type="module" src="/assets/index-DOULQOWS.js"></script>
 <link rel="canonical" href="https://go-kit.dev/configuration" />
 <meta name="theme-color" content="#e03030" />
 <meta property="og:type" content="article" />
@@ -190,6 +190,9 @@ absent-name error behavior, see [Dynamic MCP servers](/sdk/overview#dynamic-mcp-
 | `url` | string | URL for remote servers |
 | `allowedTools` | list | Whitelist of tool names to expose |
 | `excludedTools` | list | Blacklist of tool names to hide |
+| `disableSkills` | bool | Set to `true` to skip skill discovery for this server. The default is `false`. |
+| `allowedSkills` | list | Expose only the specified skills from this server. |
+| `excludedSkills` | list | Hide the specified skills from this server. |
 | `noOAuth` | bool | Skip OAuth for this server (for public servers that don't require auth) |
 | `headers` | list of strings | HTTP headers to attach to every request, each as a `"Key: Value"` string. Values support env-substitution: `${env://VAR}` or `${env://VAR:-default}`. |
 | `tasksMode` | string | When to augment `tools/call` with MCP task metadata: `auto` (default — only when the server advertises task support), `never`, or `always`. See [MCP tasks](#mcp-tasks-long-running-tools). |
@@ -199,6 +202,36 @@ A legacy format with `transport`, `args`, and `env` fields is also supported; `h
 For a one-off server without a config file, pass `--mcp 'name=command args...'`
 or `--mcp 'name=https://... -H "Key: Value"'` on the command line. See
 [CLI flags](/cli/flags#one-off-mcp-servers).
+
+### MCP skills
+
+Kit automatically discovers skills when it connects to an MCP server that
+provides them. Discovery adds skills to the catalog. It does not activate
+or install them on your machine.
+
+Use the original skill names from the server in `.kit.yml`, without the
+server prefix. Use either `allowedSkills` or `excludedSkills` for a server,
+not both. These settings are separate from the tool filters.
+
+```yaml
+mcpServers:
+  docs:
+    type: remote
+    url: "https://docs.example.com/mcp"
+    allowedSkills: ["style-guide", "release-notes"]
+  builds:
+    type: remote
+    url: "https://builds.example.com/mcp"
+    excludedSkills: ["deploy"]
+  search:
+    type: remote
+    url: "https://search.example.com/mcp"
+    disableSkills: true
+```
+
+Kit adds the server name as a prefix so you can distinguish skills with the
+same name. To [activate an MCP skill](/cli/commands#mcp-skills), use the full
+name from the catalog.
 
 ### MCP tasks (long-running tools)
 

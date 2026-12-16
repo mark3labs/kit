@@ -1632,6 +1632,20 @@ The `/` autocomplete popup lists every loaded skill that is not shadowed by anot
 
 Slash-name precedence is: built-in commands, extension commands, MCP prompts (`/server:prompt`), prompt templates, then skills. A skill whose name is already taken is left out of the popup and a warning is logged, so rename one side if that happens.
 
+### MCP skills
+
+Kit discovers skills from connected MCP servers automatically. You do not
+need to run `kit skill install`. For `activate_skill`, use the exact name
+from the catalog, including the server prefix and hash suffix. For example, use
+`/docs-review-8a631612e0fb main` to run the `review` skill from the `docs` server with
+`main` as its argument. To limit discovery, set the
+[skill filters for each server](/configuration#mcp-skills).
+
+Only after activation can the model call `read_skill_resource(name, path)`
+for that skill. Use the same prefixed `name` and a relative `path` from the
+skill's static resource manifest, such as `references/guide.md`. The tool
+reads only listed text files. It cannot read binary files or unlisted paths.
+
 ### Skills CLI flags
 
 Control which skills are loaded at startup:
@@ -2400,6 +2414,9 @@ absent-name error behavior, see [Dynamic MCP servers](/sdk/overview#dynamic-mcp-
 | `url` | string | URL for remote servers |
 | `allowedTools` | list | Whitelist of tool names to expose |
 | `excludedTools` | list | Blacklist of tool names to hide |
+| `disableSkills` | bool | Set to `true` to skip skill discovery for this server. The default is `false`. |
+| `allowedSkills` | list | Expose only the specified skills from this server. |
+| `excludedSkills` | list | Hide the specified skills from this server. |
 | `noOAuth` | bool | Skip OAuth for this server (for public servers that don't require auth) |
 | `headers` | list of strings | HTTP headers to attach to every request, each as a `"Key: Value"` string. Values support env-substitution: `${env://VAR}` or `${env://VAR:-default}`. |
 | `tasksMode` | string | When to augment `tools/call` with MCP task metadata: `auto` (default — only when the server advertises task support), `never`, or `always`. See [MCP tasks](#mcp-tasks-long-running-tools). |
@@ -2409,6 +2426,36 @@ A legacy format with `transport`, `args`, and `env` fields is also supported; `h
 For a one-off server without a config file, pass `--mcp 'name=command args...'`
 or `--mcp 'name=https://... -H "Key: Value"'` on the command line. See
 [CLI flags](/cli/flags#one-off-mcp-servers).
+
+### MCP skills
+
+Kit automatically discovers skills when it connects to an MCP server that
+provides them. Discovery adds skills to the catalog. It does not activate
+or install them on your machine.
+
+Use the original skill names from the server in `.kit.yml`, without the
+server prefix. Use either `allowedSkills` or `excludedSkills` for a server,
+not both. These settings are separate from the tool filters.
+
+```yaml
+mcpServers:
+  docs:
+    type: remote
+    url: "https://docs.example.com/mcp"
+    allowedSkills: ["style-guide", "release-notes"]
+  builds:
+    type: remote
+    url: "https://builds.example.com/mcp"
+    excludedSkills: ["deploy"]
+  search:
+    type: remote
+    url: "https://search.example.com/mcp"
+    disableSkills: true
+```
+
+Kit adds the server name as a prefix so you can distinguish skills with the
+same name. To [activate an MCP skill](/cli/commands#mcp-skills), use the full
+name from the catalog.
 
 ### MCP tasks (long-running tools)
 
@@ -5810,6 +5857,8 @@ Custom decision providers (an application-supplied `DecisionModel`):
 - [`Kit.GetModelInfo`](https://pkg.go.dev/github.com/mark3labs/kit/pkg/kit#Kit.GetModelInfo) — GetModelInfo returns detailed information about the current model (capabilities, pricing, limits).
 - [`Kit.GetModelString`](https://pkg.go.dev/github.com/mark3labs/kit/pkg/kit#Kit.GetModelString) — GetModelString returns the current model string identifier (e.g., "anthropic/claude-sonnet-4-5-20250929" or "openai/gpt-4") being used by the agent.
 - [`Kit.GetSkills`](https://pkg.go.dev/github.com/mark3labs/kit/pkg/kit#Kit.GetSkills) — GetSkills returns the skills currently active on this Kit instance.
+- [`Kit.ReadSkillResource`](https://pkg.go.dev/github.com/mark3labs/kit/pkg/kit#Kit.ReadSkillResource) — ReadSkillResource reads a listed supporting file.
+- [`Kit.ResolveSkill`](https://pkg.go.dev/github.com/mark3labs/kit/pkg/kit#Kit.ResolveSkill) — ResolveSkill loads a registered skill by its catalogue name.
 - [`Kit.GetStructuredMessages`](https://pkg.go.dev/github.com/mark3labs/kit/pkg/kit#Kit.GetStructuredMessages) — GetStructuredMessages returns the conversation messages on the current branch with full typed content parts.
 - [`Kit.GetSystemPromptSource`](https://pkg.go.dev/github.com/mark3labs/kit/pkg/kit#Kit.GetSystemPromptSource) — GetSystemPromptSource returns the raw configured value — a file path or inline text — when HasCustomSystemPrompt is true; returns an empty string when the built-in default prompt is active.
 - [`Kit.GetSystemPrompt`](https://pkg.go.dev/github.com/mark3labs/kit/pkg/kit#Kit.GetSystemPrompt) — GetSystemPrompt returns the system prompt the agent sends to the model.
@@ -8105,6 +8154,11 @@ Removing an absent server (including one removed by this rollback) returns an
 error. A successful add with no tools, including fully filtered tools, remains
 listed with `ToolCount: 0` and can be removed. Optional prompts and resources
 discovery is best-effort and does not fail the add.
+
+Kit discovers [MCP skills](/configuration#mcp-skills) automatically without
+installing them locally. Set `DisableSkills: true` in `kit.MCPServerConfig`
+to skip discovery for a server. To filter skills, set `AllowedSkills` or
+`ExcludedSkills` to a slice of server skill names without the prefix.
 
 ### In-process MCP servers
 
