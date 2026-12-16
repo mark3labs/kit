@@ -56,6 +56,11 @@ stream: true
 | `skills-dir` | string | — | Scan this directory directly for skills (overrides auto-discovery; not treated as a parent of `.agents`/`.kit`) |
 | `skill-disable` | list | — | Skill names to hide from the model catalog (still usable via `/<name>`) |
 
+The built-in system prompt relies on the supplied tool definitions rather than
+promising a fixed tool list. Excluding core tools does not require a replacement
+`system-prompt`. Custom prompts remain the author's responsibility: Kit does not
+rewrite them when tools are filtered.
+
 ## Model-specific reasoning levels
 
 Catalog effort names are preserved exactly, including `xhigh`, `max`, and future

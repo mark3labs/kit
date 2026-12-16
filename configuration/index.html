@@ -6,7 +6,7 @@
 <title>Configuration | Kit</title>
 <meta name="description" content="Configure Kit using config files, environment variables, and CLI flags.">
 <link rel="stylesheet" href="/assets/index-D6d1s1_d.css">
-<script type="module" src="/assets/index-DOULQOWS.js"></script>
+<script type="module" src="/assets/index-DYJXyzaG.js"></script>
 <link rel="canonical" href="https://go-kit.dev/configuration" />
 <meta name="theme-color" content="#e03030" />
 <meta property="og:type" content="article" />
@@ -85,6 +85,11 @@ stream: true
 | `skill` | list | — | Explicit skill files or directories to load (disables auto-discovery) |
 | `skills-dir` | string | — | Scan this directory directly for skills (overrides auto-discovery; not treated as a parent of `.agents`/`.kit`) |
 | `skill-disable` | list | — | Skill names to hide from the model catalog (still usable via `/<name>`) |
+
+The built-in system prompt relies on the supplied tool definitions rather than
+promising a fixed tool list. Excluding core tools does not require a replacement
+`system-prompt`. Custom prompts remain the author's responsibility: Kit does not
+rewrite them when tools are filtered.
 
 ## Model-specific reasoning levels
 
