@@ -144,12 +144,32 @@ func TestEstimateMessageTokens_FilePart(t *testing.T) {
 			fantasy.FilePart{
 				Filename:  strings.Repeat("f", 8), // 2 tokens
 				Data:      make([]byte, 300),      // 300/3 = 100 tokens
-				MediaType: "image/png",
+				MediaType: "application/octet-stream",
 			},
 		},
 	}
 	if got := EstimateMessageTokens([]fantasy.Message{msg}); got != 102 {
 		t.Errorf("file part tokens = %d, want 102", got)
+	}
+}
+
+func TestEstimateMediaTokens(t *testing.T) {
+	for _, tc := range []struct {
+		mime string
+		want int
+	}{
+		{"image/png", 1024}, {"audio/wav", 2048}, {"VIDEO/mp4", 8192},
+	} {
+		t.Run(tc.mime, func(t *testing.T) {
+			msg := fantasy.Message{Content: []fantasy.MessagePart{
+				fantasy.FilePart{Filename: "file", MediaType: tc.mime, Data: make([]byte, 300)},
+				fantasy.FilePart{MediaType: tc.mime},
+				fantasy.ToolResultPart{Output: fantasy.ToolResultOutputContentMedia{MediaType: tc.mime, Text: "text", Data: strings.Repeat("D", 40000)}},
+			}}
+			if got, want := EstimateMessageTokens([]fantasy.Message{msg}), 2*tc.want+2; got != want {
+				t.Errorf("got %d tokens, want %d", got, want)
+			}
+		})
 	}
 }
 

@@ -65,13 +65,30 @@ func estimateSingleMessageTokens(msg fantasy.Message) int {
 		case fantasy.ToolResultPart:
 			total += estimateToolResultTokens(p)
 		case fantasy.FilePart:
-			// Rough estimate for file/image attachments: base64
-			// encoding expands bytes by ~4/3 and providers tokenise
-			// the encoded payload, so ~3 bytes per token.
-			total += estimateTokens(p.Filename) + len(p.Data)/3
+			total += estimateTokens(p.Filename) + estimatePayloadTokens(p.MediaType, len(p.Data), len(p.Data)/3)
 		}
 	}
 	return total
+}
+
+// Providers process decoded media, not its encoded bytes. Without dimensions,
+// duration or provider usage, budget for one image or a short clip per part.
+// Keep the caller's raw or base64 estimate for other file types.
+func estimatePayloadTokens(mediaType string, size, fallback int) int {
+	if size == 0 {
+		return 0
+	}
+	kind, _, _ := strings.Cut(mediaType, "/")
+	switch strings.ToLower(kind) {
+	case "image":
+		return 1024
+	case "audio":
+		return 2048
+	case "video":
+		return 8192
+	default:
+		return fallback
+	}
 }
 
 // estimateToolResultTokens returns the estimated token count for a tool
@@ -85,7 +102,7 @@ func estimateToolResultTokens(p fantasy.ToolResultPart) int {
 			return estimateTokens(out.Error.Error())
 		}
 	case fantasy.ToolResultOutputContentMedia:
-		return estimateTokens(out.Text) + len(out.Data)/4
+		return estimateTokens(out.Text) + estimatePayloadTokens(out.MediaType, len(out.Data), len(out.Data)/4)
 	}
 	return 0
 }

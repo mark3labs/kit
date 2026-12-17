@@ -328,3 +328,26 @@ func TestStripMediaParts_ReplacesMediaToolResults(t *testing.T) {
 		t.Error("the input messages were modified")
 	}
 }
+
+func TestLargeMediaContext(t *testing.T) {
+	k := newOverflowTestKit(t)
+	k.modelString = "openai/gpt-4o"
+	png := fantasy.FilePart{MediaType: "image/png", Data: make([]byte, 1<<20)}
+	msg := fantasy.Message{Role: fantasy.MessageRoleUser, Content: []fantasy.MessagePart{
+		png, png, fantasy.FilePart{MediaType: "video/mp4", Data: make([]byte, 20_400_000)},
+	}}
+	if _, err := k.session.AppendMessage(msg); err != nil {
+		t.Fatal(err)
+	}
+	stats := k.GetContextStats()
+	if stats.EstimatedTokens <= 0 || stats.EstimatedTokens >= stats.ContextLimit {
+		t.Errorf("unexpected media estimate: %+v", stats)
+	}
+	if k.ShouldCompact() {
+		t.Error("media alone triggered compaction")
+	}
+	k.setContextBaseline(stats.ContextLimit)
+	if k.GetContextStats().EstimatedTokens != stats.ContextLimit || !k.ShouldCompact() {
+		t.Error("expected provider count to take precedence")
+	}
+}
