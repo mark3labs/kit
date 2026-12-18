@@ -59,14 +59,16 @@ function download(url, dest) {
         return;
       }
 
-      https
-        .get(url, (response) => {
+      const req = https
+        .get(url, { headers: { Connection: "close" } }, (response) => {
           if (response.statusCode >= 300 && response.statusCode < 400 && response.headers.location) {
+            response.resume();
             follow(response.headers.location, redirects + 1);
             return;
           }
 
           if (response.statusCode !== 200) {
+            response.resume();
             reject(new Error(`Failed to download: ${response.statusCode}`));
             return;
           }
@@ -74,15 +76,27 @@ function download(url, dest) {
           const file = createWriteStream(dest);
           response.pipe(file);
           file.on("finish", () => {
-            file.close();
-            resolve();
+            file.close(() => resolve());
           });
           file.on("error", (err) => {
-            unlinkSync(dest);
+            try {
+              unlinkSync(dest);
+            } catch {}
+            reject(err);
+          });
+          response.on("error", (err) => {
+            file.destroy();
+            try {
+              unlinkSync(dest);
+            } catch {}
             reject(err);
           });
         })
         .on("error", reject);
+
+      req.setTimeout(60000, () => {
+        req.destroy(new Error("Download timed out"));
+      });
     };
 
     follow(url);
@@ -90,15 +104,20 @@ function download(url, dest) {
 }
 
 function extract(archivePath, destDir, platform) {
-  if (platform === "windows") {
-    // Use PowerShell to extract zip on Windows
-    spawnSync("powershell", [
-      "-Command",
-      `Expand-Archive -Path "${archivePath}" -DestinationPath "${destDir}" -Force`,
-    ]);
-  } else {
-    // Use tar for Unix systems
-    spawnSync("tar", ["-xzf", archivePath, "-C", destDir]);
+  const result =
+    platform === "windows"
+      ? spawnSync("powershell", [
+          "-Command",
+          `Expand-Archive -Path "${archivePath}" -DestinationPath "${destDir}" -Force`,
+        ])
+      : spawnSync("tar", ["-xzf", archivePath, "-C", destDir]);
+
+  if (result.error) {
+    throw result.error;
+  }
+  if (result.status !== 0) {
+    const stderr = result.stderr ? result.stderr.toString().trim() : "";
+    throw new Error(`Extraction failed (exit ${result.status})${stderr ? `: ${stderr}` : ""}`);
   }
 }
 
@@ -113,38 +132,42 @@ async function main() {
 
   const binDir = path.join(__dirname, "bin");
   const archivePath = path.join(__dirname, filename);
+  const tempDir = path.join(binDir, ".tmp-extract");
   const binaryPath = path.join(binDir, binaryName);
 
   console.log(`Installing ${BINARY} v${VERSION} (${platform}/${arch})...`);
   console.log(`Downloading from ${url}...`);
 
   try {
-    // Ensure bin directory exists
-    mkdirSync(binDir, { recursive: true });
+    // Ensure bin and temp extraction directories exist
+    mkdirSync(tempDir, { recursive: true });
 
     // Download archive
     await download(url, archivePath);
 
-    // Extract
-    extract(archivePath, binDir, platform);
+    // Extract to temp dir so we never overwrite the bin/kit JS wrapper script
+    extract(archivePath, tempDir, platform);
 
-    // Rename binary (archive contains "kit", we want "kit-bin" on Unix)
+    // Move binary (archive contains "kit", we want "kit-bin" on Unix)
     const extractedName = platform === "windows" ? `${BINARY}.exe` : BINARY;
-    const extractedPath = path.join(binDir, extractedName);
-    if (extractedPath !== binaryPath && fs.existsSync(extractedPath)) {
-      fs.renameSync(extractedPath, binaryPath);
+    const extractedPath = path.join(tempDir, extractedName);
+    if (!fs.existsSync(extractedPath)) {
+      throw new Error(`Extracted binary not found at ${extractedPath}`);
     }
+    fs.renameSync(extractedPath, binaryPath);
 
     // Make executable on Unix
     if (platform !== "windows") {
       chmodSync(binaryPath, 0o755);
     }
 
-    // Clean up archive
+    // Clean up archive and temp extraction dir
     unlinkSync(archivePath);
+    fs.rmSync(tempDir, { recursive: true, force: true });
 
     console.log(`Successfully installed ${BINARY} to ${binaryPath}`);
   } catch (err) {
+    fs.rmSync(tempDir, { recursive: true, force: true });
     console.error(`Failed to install ${BINARY}: ${err.message}`);
     process.exit(1);
   }
