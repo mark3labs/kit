@@ -131,14 +131,21 @@ const (
 // of ContentPart blocks. This design enables a single assistant message to
 // carry text, reasoning, and multiple tool calls as discrete, typed blocks
 // rather than flattening everything into strings.
+//
+// Source and Description tag messages that were injected rather than typed
+// (e.g. goal kickoffs). They are not sent to the model; LLM conversions
+// leave them empty. They survive session persistence so the transcript can
+// render injected messages differently from user-typed input.
 type Message struct {
-	ID        string        `json:"id"`
-	Role      MessageRole   `json:"role"`
-	Parts     []ContentPart `json:"parts"`
-	Model     string        `json:"model,omitempty"`
-	Provider  string        `json:"provider,omitempty"`
-	CreatedAt time.Time     `json:"created_at"`
-	UpdatedAt time.Time     `json:"updated_at"`
+	ID          string        `json:"id"`
+	Role        MessageRole   `json:"role"`
+	Parts       []ContentPart `json:"parts"`
+	Model       string        `json:"model,omitempty"`
+	Provider    string        `json:"provider,omitempty"`
+	Source      string        `json:"source,omitempty"`
+	Description string        `json:"description,omitempty"`
+	CreatedAt   time.Time     `json:"created_at"`
+	UpdatedAt   time.Time     `json:"updated_at"`
 }
 
 // --- Typed accessors ---

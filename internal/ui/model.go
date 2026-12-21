@@ -27,6 +27,7 @@ import (
 	"github.com/mark3labs/kit/internal/app"
 	"github.com/mark3labs/kit/internal/auth"
 	"github.com/mark3labs/kit/internal/core"
+	"github.com/mark3labs/kit/internal/goal"
 	"github.com/mark3labs/kit/internal/message"
 	"github.com/mark3labs/kit/internal/models"
 	"github.com/mark3labs/kit/internal/osc7501"
@@ -201,6 +202,15 @@ type AppController interface {
 	// KillSubagent stops the running subagent with the given ID. Returns
 	// false when no such subagent is running. Used by /kill-subagent.
 	KillSubagent(id string) bool
+	// GoalState returns a copy of the active session's goal state, or nil
+	// when the session has no goal. A goal belongs to its session, so this
+	// changes when the session changes.
+	GoalState() *goal.State
+	// RunGoalCommand executes /goal argument text: an objective, or the
+	// control words pause, resume, or clear. The returned error is
+	// user-facing; the result carries the new goal state and the transcript
+	// notice to print.
+	RunGoalCommand(args string) (app.GoalCommandResult, error)
 }
 
 // SkillItem holds display metadata about a loaded skill for the startup
@@ -758,6 +768,10 @@ type AppModel struct {
 	// sheet is the open read-only sheet (/help and the info commands); nil
 	// while closed.
 	sheet *sheetModal
+
+	// goalState is the current session's goal, shown by the status bar
+	// indicator and the goal sheet. Nil when the session has no goal.
+	goalState *goal.State
 
 	// modelName is the LLM model name shown in rendered messages.
 	modelName string
@@ -1342,6 +1356,10 @@ func NewAppModel(appCtrl AppController, opts AppModelOptions) *AppModel {
 	m.switchSession = opts.SwitchSession
 	m.killSession = opts.KillSession
 	m.reloadExtensions = opts.ReloadExtensions
+
+	// A resumed session may carry a goal: seed the indicator from the app
+	// layer so it shows before the first goal event arrives.
+	m.goalState = appCtrl.GoalState()
 
 	// Store context/skills metadata and tool counts for startup display.
 	m.contextPaths = opts.ContextPaths
@@ -2807,6 +2825,11 @@ func (m *AppModel) renderStatusBar() string {
 	if m.modelMode != "" {
 		middleParts = append(middleParts, veryMuted.Render("mode: "+m.modelMode))
 	}
+	// The session's goal is ambient context, like the model: it stays up
+	// while the loop works and names the state when it stops.
+	if indicator := m.goalIndicator(); indicator != "" {
+		middleParts = append(middleParts, indicator)
+	}
 	if m.getStatusBarEntries != nil {
 		for _, e := range m.getStatusBarEntries() {
 			middleParts = append(middleParts, veryMuted.Render(e.Text))
@@ -3745,6 +3768,8 @@ func (m *AppModel) handleSlashCommand(sc *commands.SlashCommand, args string) te
 		return m.handleModelModeCommand(args)
 	case "/jobs":
 		m.handleJobsCommand(strings.Fields(args))
+	case "/goal":
+		return m.handleGoalCommand(args)
 	case "/cancel-job":
 		m.handleCancelJobCommand(strings.Fields(args))
 	case "/subagents":
@@ -5858,6 +5883,11 @@ func (m *AppModel) handleResumeCommand() tea.Cmd {
 // This gives the user visual context of the conversation when resuming or
 // importing a session. Call this after switchSession succeeds.
 func (m *AppModel) renderSessionHistory() {
+	// A goal belongs to its session: re-read the indicator whenever the
+	// transcript is rebuilt (resume, fork, new, undo), before the snapshot
+	// check, because a session-less app has no goal either.
+	m.refreshGoalState()
+
 	if _, ok := m.appCtrl.SessionSnapshot(); !ok {
 		// No session to render from — leave the transcript untouched rather
 		// than blanking a conversation the session layer knows nothing about
@@ -5894,6 +5924,18 @@ func (m *AppModel) renderSessionHistory() {
 	for _, msg := range history {
 		switch msg.Role {
 		case message.RoleUser:
+			// Goal-injected messages: the kickoff shows as one notice row,
+			// continuations and reminders stay in the model context only.
+			if strings.HasPrefix(msg.Source, "goal-") {
+				if msg.Source == goal.SourceKickoff && strings.TrimSpace(msg.Description) != "" {
+					notice, createdAt := msg.Description, msg.CreatedAt
+					item := NewThemedMessageItem(generateMessageID(), "system", notice, func() string {
+						return m.renderer.RenderSystemMessage("◎ "+notice, createdAt).Content
+					})
+					m.messages = append(m.messages, item)
+				}
+				continue
+			}
 			text := strings.TrimSpace(msg.Content())
 			if text != "" {
 				createdAt := msg.CreatedAt
@@ -7463,6 +7505,28 @@ func (m *AppModel) handleAppMessage(msg tea.Msg, cmds []tea.Cmd) (tea.Model, tea
 		}
 		m.setAgentState(stateInput)
 		m.printSystemMessage(fmt.Sprintf("Compaction failed: %v", msg.Err))
+
+	case app.GoalUpdatedEvent:
+		previous := m.goalState
+		m.goalState = msg.State
+		if msg.Notice != "" {
+			m.printSystemMessage("◎ " + msg.Notice)
+		}
+		// Toast the loop-driven transitions the user did not ask for: the
+		// goal was met or paused while the session was working.
+		if previous != nil && msg.State != nil && previous.Status != msg.State.Status {
+			switch msg.State.Status {
+			case goal.StatusComplete:
+				cmds = append(cmds, m.showToastFor("goal", "Goal met"))
+			case goal.StatusPaused:
+				cmds = append(cmds, m.showToastFor("goal", "Goal paused"))
+			}
+		}
+		// A cleared goal closes its sheet.
+		if msg.State == nil && m.sheet != nil && m.sheet.isGoal {
+			m.sheet = nil
+		}
+		m.layoutDirty = true
 
 	case app.ModelChangedEvent:
 		// Extension changed the model — update display name in status bar

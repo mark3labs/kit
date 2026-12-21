@@ -737,6 +737,29 @@ func (tm *TreeManager) AppendLLMMessage(msg fantasy.Message) (string, error) {
 	return tm.AppendMessage(message.FromLLMMessage(msg))
 }
 
+// AppendSyntheticMessage appends a user-role message tagged with a source
+// (the goal package's Source kinds) and an optional short transcript
+// description. The message is part of the model context like any user
+// message; the tags only change how the transcript shows it, and let feature
+// loops recognize their own messages after a restart.
+func (tm *TreeManager) AppendSyntheticMessage(text, source, description string) (string, error) {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+
+	if err := tm.validateParentChainLocked(tm.leafID, ""); err != nil {
+		return "", fmt.Errorf("parent chain validation failed: %w", err)
+	}
+	msg := message.Message{
+		Role:  message.RoleUser,
+		Parts: []message.ContentPart{message.TextContent{Text: text}},
+	}
+	entry, err := NewMessageEntryWithSource(tm.leafID, msg, source, description)
+	if err != nil {
+		return "", err
+	}
+	return tm.commitLeafLocked(entry, entry.ID, "message")
+}
+
 // AppendStep persists one agent step — the group of messages a single model
 // request produced — with one buffered write, one flush, and one fsync.
 //

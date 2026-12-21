@@ -67,12 +67,20 @@ type treeEntry interface{ header() *Entry }
 // MessageEntry stores a conversation message as a tree entry. The message
 // content uses the same type-tagged parts format as the existing session
 // persistence layer, enabling reuse of MarshalParts/UnmarshalParts.
+//
+// Source and Description tag messages that were injected rather than typed
+// (see the goal package's Source kinds). Source survives persistence so the
+// transcript and feature loops can tell them apart after a restart;
+// Description is a short one-line summary shown in the transcript notice.
+// Both are empty for ordinary conversation messages.
 type MessageEntry struct {
 	Entry
-	Role     string          `json:"role"`
-	Parts    json.RawMessage `json:"parts"` // type-tagged parts array
-	Model    string          `json:"model,omitempty"`
-	Provider string          `json:"provider,omitempty"`
+	Role        string          `json:"role"`
+	Parts       json.RawMessage `json:"parts"` // type-tagged parts array
+	Model       string          `json:"model,omitempty"`
+	Provider    string          `json:"provider,omitempty"`
+	Source      string          `json:"source,omitempty"`
+	Description string          `json:"description,omitempty"`
 }
 
 // IncompleteOutputEntry stores unfinished text outside normal model history.
@@ -177,16 +185,28 @@ func NewEntry(entryType EntryType, parentID string) Entry {
 // NewMessageEntry creates a MessageEntry from a message.Message, linking it
 // to the given parent entry in the tree.
 func NewMessageEntry(parentID string, msg message.Message) (*MessageEntry, error) {
+	return newMessageEntry(parentID, msg, "", "")
+}
+
+// NewMessageEntryWithSource creates a MessageEntry tagged with the message's
+// Source and Description, for injected messages such as goal kickoffs.
+func NewMessageEntryWithSource(parentID string, msg message.Message, source, description string) (*MessageEntry, error) {
+	return newMessageEntry(parentID, msg, source, description)
+}
+
+func newMessageEntry(parentID string, msg message.Message, source, description string) (*MessageEntry, error) {
 	parts, err := message.MarshalParts(msg.Parts)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal message parts: %w", err)
 	}
 	return &MessageEntry{
-		Entry:    NewEntry(EntryTypeMessage, parentID),
-		Role:     string(msg.Role),
-		Parts:    parts,
-		Model:    msg.Model,
-		Provider: msg.Provider,
+		Entry:       NewEntry(EntryTypeMessage, parentID),
+		Role:        string(msg.Role),
+		Parts:       parts,
+		Model:       msg.Model,
+		Provider:    msg.Provider,
+		Source:      source,
+		Description: description,
 	}, nil
 }
 
@@ -390,19 +410,22 @@ func (e *MessageEntry) Text() string {
 }
 
 // ToMessage converts a MessageEntry back to a message.Message by
-// unmarshaling the type-tagged parts.
+// unmarshaling the type-tagged parts. The entry's Source and Description
+// tags carry over.
 func (e *MessageEntry) ToMessage() (message.Message, error) {
 	parts, err := message.UnmarshalParts(e.Parts)
 	if err != nil {
 		return message.Message{}, fmt.Errorf("failed to unmarshal parts: %w", err)
 	}
 	return message.Message{
-		ID:        e.ID,
-		Role:      message.MessageRole(e.Role),
-		Parts:     parts,
-		Model:     e.Model,
-		Provider:  e.Provider,
-		CreatedAt: e.Timestamp,
-		UpdatedAt: e.Timestamp,
+		ID:          e.ID,
+		Role:        message.MessageRole(e.Role),
+		Parts:       parts,
+		Model:       e.Model,
+		Provider:    e.Provider,
+		Source:      e.Source,
+		Description: e.Description,
+		CreatedAt:   e.Timestamp,
+		UpdatedAt:   e.Timestamp,
 	}, nil
 }

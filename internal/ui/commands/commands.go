@@ -2,6 +2,7 @@ package commands
 
 import (
 	"slices"
+	"strings"
 )
 
 // SlashCommand represents a user-invokable slash command with its metadata.
@@ -50,6 +51,21 @@ var SlashCommands = []SlashCommand{
 		Description: "Show token usage statistics",
 		Category:    "Info",
 		Aliases:     []string{"/u"},
+	},
+	{
+		Name:        "/goal",
+		Description: "Keep working until an objective is met (/goal pause|resume|clear)",
+		Category:    "System",
+		HasArgs:     true,
+		Complete: func(prefix string) []string {
+			var out []string
+			for _, control := range []string{"pause", "resume", "clear"} {
+				if strings.HasPrefix(control, strings.ToLower(prefix)) {
+					out = append(out, control)
+				}
+			}
+			return out
+		},
 	},
 	{
 		Name:        "/reset-usage",
