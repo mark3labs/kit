@@ -55,7 +55,12 @@ func TestNotifyMCPToolsReadyBeforeSetProgram(t *testing.T) {
 	case <-model.seen:
 	case <-time.After(5 * time.Second):
 		p.Kill()
-		<-done
+		// Wait for the program goroutine to finish. Its exit error after a
+		// kill is expected; this branch fails on the missing event, not the
+		// kill.
+		if err := <-done; err != nil {
+			t.Logf("program stopped with: %v", err)
+		}
 		t.Fatal("MCPToolsReadyEvent was not delivered after SetProgram")
 	}
 	if err := <-done; err != nil {

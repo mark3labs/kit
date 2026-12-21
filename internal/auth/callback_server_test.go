@@ -87,7 +87,8 @@ func TestCallbackSingleFamilyFallback(t *testing.T) {
 			}
 			_ = response.Body.Close()
 			select {
-			case <-server.ErrorChan:
+			case err := <-server.ErrorChan:
+				_ = err
 			case <-time.After(time.Second):
 				t.Fatal("matching-state denial did not stop login")
 			}
