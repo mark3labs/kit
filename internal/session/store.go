@@ -93,17 +93,21 @@ func ListAllSessions() ([]SessionInfo, error) {
 // listSessionsInDir reads all .jsonl files in a directory and extracts session info.
 // Empty sessions (no messages) are automatically cleaned up and not returned.
 func listSessionsInDir(dir string) ([]SessionInfo, error) {
-	if _, err := os.Stat(dir); err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("failed to read directory %s: %w", dir, err)
+	d := scanOneSessionDir(dir)
+	if d.err != nil {
+		return nil, fmt.Errorf("failed to read directory %s: %w", dir, d.err)
 	}
-	return listSessionsInDirs([]string{dir}), nil
+	return listSessionsFromScanned([]dirScanResult{d}), nil
 }
 
 // listSessionsInDirs discovers and extracts session metadata across dirs.
-// Each directory carries a compact on-disk index (.session-index.v1) keyed by
+// Unreadable directories are skipped (matching ListAllSessions behavior).
+func listSessionsInDirs(dirs []string) []SessionInfo {
+	return listSessionsFromScanned(scanSessionDirs(dirs))
+}
+
+// listSessionsFromScanned extracts session metadata from scanned directories.
+// Each directory carries a compact on-disk index (.session-index.v2) keyed by
 // file name and validated against (size, mtime), so unchanged historical files
 // are never opened or parsed again. Any new or modified files are extracted in
 // parallel across a single worker pool and persisted back into their directory
@@ -111,8 +115,7 @@ func listSessionsInDir(dir string) ([]SessionInfo, error) {
 //
 // Unreadable or malformed files are skipped. Empty sessions (no messages) are
 // deleted (unless currently locked) and not returned.
-func listSessionsInDirs(dirs []string) []SessionInfo {
-	scanned := scanSessionDirs(dirs)
+func listSessionsFromScanned(scanned []dirScanResult) []SessionInfo {
 
 	type extractJob struct {
 		dirIdx int
@@ -122,6 +125,9 @@ func listSessionsInDirs(dirs []string) []SessionInfo {
 	var jobs []extractJob
 	totalFiles := 0
 	for i, d := range scanned {
+		if d.err != nil {
+			continue
+		}
 		totalFiles += len(d.files)
 		for _, f := range d.files {
 			if c, ok := d.cached[f.name]; ok && c.size == f.size && c.modTimeNS == f.modTimeNS {
@@ -175,6 +181,9 @@ func listSessionsInDirs(dirs []string) []SessionInfo {
 
 	sessions := make([]SessionInfo, 0, totalFiles)
 	for i, d := range scanned {
+		if d.err != nil {
+			continue
+		}
 		if len(d.files) == 0 {
 			if len(d.cached) > 0 {
 				saves = append(saves, saveJob{dir: d.dir, entries: nil})

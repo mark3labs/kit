@@ -3,6 +3,7 @@ package session
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -301,5 +302,162 @@ func TestSessionIndexEmptyLockedNotCached(t *testing.T) {
 	}
 	if _, err := os.Stat(emptyPath); !os.IsNotExist(err) {
 		t.Fatalf("unlocked empty session was not removed, stat err = %v", err)
+	}
+}
+
+// TestSessionIndexRejectsNonPositiveMessageCount verifies that a corrupted
+// index containing a zero or negative MessageCount is rejected and rebuilt from
+// JSONL rather than causing populated sessions to be deleted as empty.
+func TestSessionIndexRejectsNonPositiveMessageCount(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	cwd := t.TempDir()
+
+	tm, err := CreateTreeSession(cwd)
+	if err != nil {
+		t.Fatalf("CreateTreeSession: %v", err)
+	}
+	if _, err := tm.AppendMessage(newTestMessage("do not delete me")); err != nil {
+		t.Fatalf("AppendMessage: %v", err)
+	}
+	sessionPath := tm.GetFilePath()
+	if err := tm.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	fi, err := os.Stat(sessionPath)
+	if err != nil {
+		t.Fatalf("Stat session: %v", err)
+	}
+
+	dir := DefaultSessionDir(cwd)
+	name := filepath.Base(sessionPath)
+
+	for _, badCount := range []int{0, -1} {
+		badData := encodeSessionIndex(map[string]indexedSession{
+			name: {
+				size:      fi.Size(),
+				modTimeNS: fi.ModTime().UnixNano(),
+				info: SessionInfo{
+					Path:         sessionPath,
+					ID:           tm.GetSessionID(),
+					Cwd:          cwd,
+					Created:      time.Now().UTC(),
+					Modified:     time.Now().UTC(),
+					MessageCount: badCount,
+					FirstMessage: "do not delete me",
+				},
+			},
+		})
+		if _, err := decodeSessionIndex(badData, dir); err == nil {
+			t.Fatalf("decodeSessionIndex accepted MessageCount=%d, want error", badCount)
+		}
+
+		// Write the bad index to disk and verify ListSessions preserves the
+		// populated session file and rebuilds a valid index.
+		indexPath := filepath.Join(dir, sessionIndexName)
+		if err := os.WriteFile(indexPath, badData, 0o644); err != nil {
+			t.Fatalf("WriteFile bad index: %v", err)
+		}
+		invalidateDirIndex(dir)
+
+		sessions, err := ListSessions(cwd)
+		if err != nil {
+			t.Fatalf("ListSessions with bad MessageCount=%d: %v", badCount, err)
+		}
+		if len(sessions) != 1 || sessions[0].MessageCount != 1 {
+			t.Fatalf("got %+v after bad count %d, want 1 session with MessageCount=1", sessions, badCount)
+		}
+		if _, err := os.Stat(sessionPath); err != nil {
+			t.Fatalf("populated session file was deleted when index had MessageCount=%d: %v", badCount, err)
+		}
+	}
+}
+
+// TestSessionIndexPreservesEpochAndZeroTimestamps verifies that the index
+// distinguishes a valid Unix epoch timestamp (1970-01-01T00:00:00Z) from a
+// missing (zero) time.Time.
+func TestSessionIndexPreservesEpochAndZeroTimestamps(t *testing.T) {
+	epoch := time.Unix(0, 0).UTC()
+	dir := t.TempDir()
+
+	in := map[string]indexedSession{
+		"epoch.jsonl": {
+			size:      123,
+			modTimeNS: 456,
+			info: SessionInfo{
+				Path:         filepath.Join(dir, "epoch.jsonl"),
+				ID:           "epoch-id",
+				Cwd:          "/work",
+				Created:      epoch,
+				Modified:     epoch,
+				MessageCount: 1,
+				FirstMessage: "hello",
+			},
+		},
+		"zero.jsonl": {
+			size:      789,
+			modTimeNS: 1011,
+			info: SessionInfo{
+				Path:         filepath.Join(dir, "zero.jsonl"),
+				ID:           "zero-id",
+				Cwd:          "/work",
+				MessageCount: 2,
+				FirstMessage: "world",
+			},
+		},
+	}
+
+	data := encodeSessionIndex(in)
+	got, err := decodeSessionIndex(data, dir)
+	if err != nil {
+		t.Fatalf("decodeSessionIndex: %v", err)
+	}
+
+	ep := got["epoch.jsonl"].info
+	if ep.Created.IsZero() || !ep.Created.Equal(epoch) {
+		t.Errorf("epoch Created = %v (IsZero=%v), want %v", ep.Created, ep.Created.IsZero(), epoch)
+	}
+	if ep.Modified.IsZero() || !ep.Modified.Equal(epoch) {
+		t.Errorf("epoch Modified = %v (IsZero=%v), want %v", ep.Modified, ep.Modified.IsZero(), epoch)
+	}
+
+	zr := got["zero.jsonl"].info
+	if !zr.Created.IsZero() {
+		t.Errorf("zero Created = %v, want zero time", zr.Created)
+	}
+	if !zr.Modified.IsZero() {
+		t.Errorf("zero Modified = %v, want zero time", zr.Modified)
+	}
+}
+
+// TestListSessionsReturnsReadDirError verifies that an unreadable session
+// directory returns an error from ListSessions instead of silently returning
+// an empty list, while a non-existent directory still returns (nil, nil).
+func TestListSessionsReturnsReadDirError(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("chmod 0o000 directory read test requires non-root Unix")
+	}
+
+	t.Setenv("HOME", t.TempDir())
+	cwd := t.TempDir()
+
+	// Non-existent directory: must return (nil, nil).
+	got, err := ListSessions(cwd)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("missing dir: got (%v, %v), want (nil, nil)", got, err)
+	}
+
+	// Unreadable existing directory: must return an error.
+	sessionDir := DefaultSessionDir(cwd)
+	if err := os.MkdirAll(sessionDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.Chmod(sessionDir, 0o000); err != nil {
+		t.Fatalf("Chmod 0000: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(sessionDir, 0o755) })
+
+	if _, err := ListSessions(cwd); err == nil {
+		t.Fatal("ListSessions on unreadable directory returned nil error, want error")
 	}
 }

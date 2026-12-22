@@ -17,8 +17,16 @@ import (
 // stale caches are rebuilt automatically.
 const (
 	sessionIndexMagic   = "KITIDX"
-	sessionIndexVersion = 1
-	sessionIndexName    = ".session-index.v1"
+	sessionIndexVersion = 2
+	sessionIndexName    = ".session-index.v2"
+)
+
+// Timestamp presence bitmask flags stored in each binary index entry so a
+// missing (zero) time.Time is distinguishable from the valid Unix epoch
+// (1970-01-01T00:00:00Z, whose UnixNano is also 0).
+const (
+	indexFlagHasCreated  uint8 = 1 << 0
+	indexFlagHasModified uint8 = 1 << 1
 )
 
 // indexedSession holds one cached SessionInfo entry alongside the file
@@ -145,7 +153,7 @@ func invalidateDirIndex(dir string) {
 //	  name (uvarint len + bytes)
 //	  size (int64 LE) | modTimeNS (int64 LE)
 //	  createdNS (int64 LE) | modifiedNS (int64 LE)
-//	  messageCount (int32 LE)
+//	  messageCount (int32 LE) | flags (uint8)
 //	  id, cwd, name, parentSessionPath, parentSessionID, subagentTask, firstMessage
 //	  (each as uvarint len + bytes)
 func encodeSessionIndex(entries map[string]indexedSession) []byte {
@@ -157,7 +165,7 @@ func encodeSessionIndex(entries map[string]indexedSession) []byte {
 	binary.LittleEndian.PutUint32(hdr[2:6], uint32(len(entries)))
 	buf.Write(hdr[:])
 
-	var fixed [36]byte
+	var fixed [37]byte
 	var lenBuf [binary.MaxVarintLen64]byte
 	writeStr := func(s string) {
 		n := binary.PutUvarint(lenBuf[:], uint64(len(s)))
@@ -170,15 +178,19 @@ func encodeSessionIndex(entries map[string]indexedSession) []byte {
 		binary.LittleEndian.PutUint64(fixed[0:8], uint64(e.size))
 		binary.LittleEndian.PutUint64(fixed[8:16], uint64(e.modTimeNS))
 		var createdNS, modifiedNS int64
+		var flags uint8
 		if !e.info.Created.IsZero() {
 			createdNS = e.info.Created.UnixNano()
+			flags |= indexFlagHasCreated
 		}
 		if !e.info.Modified.IsZero() {
 			modifiedNS = e.info.Modified.UnixNano()
+			flags |= indexFlagHasModified
 		}
 		binary.LittleEndian.PutUint64(fixed[16:24], uint64(createdNS))
 		binary.LittleEndian.PutUint64(fixed[24:32], uint64(modifiedNS))
 		binary.LittleEndian.PutUint32(fixed[32:36], uint32(e.info.MessageCount))
+		fixed[36] = flags
 		buf.Write(fixed[:])
 
 		writeStr(e.info.ID)
@@ -202,8 +214,8 @@ func decodeSessionIndex(data []byte, dir string) (map[string]indexedSession, err
 		return nil, errInvalidIndex
 	}
 	count := binary.LittleEndian.Uint32(data[8:12])
-	// Sanity cap: each entry takes at least 44 bytes on disk.
-	if uint64(count)*44 > uint64(len(data)-12) {
+	// Sanity cap: each entry takes at least 45 bytes on disk (37 fixed + 8 length bytes).
+	if uint64(count)*45 > uint64(len(data)-12) {
 		return nil, errInvalidIndex
 	}
 
@@ -228,7 +240,7 @@ func decodeSessionIndex(data []byte, dir string) (map[string]indexedSession, err
 		if err != nil {
 			return nil, err
 		}
-		if len(data)-pos < 36 {
+		if len(data)-pos < 37 {
 			return nil, io.ErrUnexpectedEOF
 		}
 		size := int64(binary.LittleEndian.Uint64(data[pos : pos+8]))
@@ -236,7 +248,18 @@ func decodeSessionIndex(data []byte, dir string) (map[string]indexedSession, err
 		createdNS := int64(binary.LittleEndian.Uint64(data[pos+16 : pos+24]))
 		modifiedNS := int64(binary.LittleEndian.Uint64(data[pos+24 : pos+32]))
 		msgCount := int(int32(binary.LittleEndian.Uint32(data[pos+32 : pos+36])))
-		pos += 36
+		flags := data[pos+36]
+		pos += 37
+
+		// Never accept non-positive cached message counts: the writer only
+		// caches populated sessions, and a corrupt 0 count would cause empty-
+		// session cleanup to delete a populated JSONL file.
+		if msgCount <= 0 {
+			return nil, errInvalidIndex
+		}
+		if flags & ^(indexFlagHasCreated|indexFlagHasModified) != 0 {
+			return nil, errInvalidIndex
+		}
 
 		id, err := readStr()
 		if err != nil {
@@ -268,10 +291,10 @@ func decodeSessionIndex(data []byte, dir string) (map[string]indexedSession, err
 		}
 
 		var created, modified time.Time
-		if createdNS != 0 {
+		if flags&indexFlagHasCreated != 0 {
 			created = time.Unix(0, createdNS).UTC()
 		}
-		if modifiedNS != 0 {
+		if flags&indexFlagHasModified != 0 {
 			modified = time.Unix(0, modifiedNS).UTC()
 		}
 
@@ -299,12 +322,13 @@ func decodeSessionIndex(data []byte, dir string) (map[string]indexedSession, err
 	return entries, nil
 }
 
-// dirScanResult holds the stat'd files and cached index for one session
-// directory.
+// dirScanResult holds the stat'd files, cached index, and any ReadDir error
+// for one session directory.
 type dirScanResult struct {
 	dir    string
 	files  []sessionFileStat
 	cached map[string]indexedSession
+	err    error
 }
 
 type sessionFileStat struct {
@@ -349,7 +373,10 @@ func scanSessionDirs(dirs []string) []dirScanResult {
 func scanOneSessionDir(dir string) dirScanResult {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return dirScanResult{dir: dir}
+		if os.IsNotExist(err) {
+			return dirScanResult{dir: dir}
+		}
+		return dirScanResult{dir: dir, err: err}
 	}
 	cached := loadDirIndex(dir)
 	files := make([]sessionFileStat, 0, len(entries))
