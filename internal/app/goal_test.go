@@ -2,7 +2,9 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -218,15 +220,19 @@ func TestGoalCommandControls(t *testing.T) {
 // the reviewer is still running, and the loop's later verdict cannot
 // overwrite it: the revision guard drops the stale continuation.
 func TestGoalUserPauseBeatsRunningReview(t *testing.T) {
+	entered := make(chan struct{})
 	release := make(chan struct{})
 	a, tm := newGoalTestApp(t, Options{
 		GoalJudgeFunc: func(ctx context.Context, req kit.CompleteRequest) (kit.CompleteResponse, error) {
+			close(entered)
 			select {
 			case <-release:
 			case <-ctx.Done():
 				return kit.CompleteResponse{}, ctx.Err()
 			}
-			return kit.CompleteResponse{Text: `{"verdict":"done","reason":"ok"}`}, nil
+			// A continue verdict: only the revision guard keeps the loop from
+			// appending a continuation behind the user's pause.
+			return kit.CompleteResponse{Text: `{"verdict":"continue","reason":"keep going"}`}, nil
 		},
 	})
 	defer a.Close()
@@ -234,7 +240,13 @@ func TestGoalUserPauseBeatsRunningReview(t *testing.T) {
 	if _, err := a.RunGoalCommand("obj"); err != nil {
 		t.Fatalf("set: %v", err)
 	}
-	// The reviewer is running (the app is busy). The user pause lands.
+	// Wait until the reviewer is actually running, so the pause below lands
+	// mid-review and exercises the guard instead of racing ahead of it.
+	select {
+	case <-entered:
+	case <-time.After(20 * time.Second):
+		t.Fatal("reviewer never ran")
+	}
 	if _, err := a.RunGoalCommand("PAUSE"); err != nil {
 		t.Fatalf("PAUSE: %v", err)
 	}
@@ -715,6 +727,172 @@ func TestGoalJudgeCancelPausesGoal(t *testing.T) {
 	st := a.GoalState()
 	if st == nil || st.Status != goal.StatusPaused || st.Reason != "Stopped by the user" {
 		t.Fatalf("state = %+v, want paused/Stopped by the user", st)
+	}
+}
+
+// TestScanGoalRoundSkipsReminders checks that synthetic goal messages are
+// not treated as user speech: a reminder between the marker and the leaf must
+// not reach the reviewer as a user message, while the scan still finds the
+// round marker behind it.
+func TestScanGoalRoundSkipsReminders(t *testing.T) {
+	a, tm := newGoalTestApp(t, Options{})
+	defer a.Close()
+
+	if _, err := tm.AppendSyntheticMessage(goal.Kickoff("obj"), goal.SourceKickoff, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tm.AppendSyntheticMessage(goal.Reminder("obj"), goal.SourceReminder, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tm.AppendMessage(message.Message{
+		Role:  message.RoleUser,
+		Parts: []message.ContentPart{message.TextContent{Text: "real question"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	r := a.scanGoalRound()
+	if !r.found {
+		t.Fatal("round marker not found behind the reminder")
+	}
+	if len(r.users) != 1 || r.users[0] != "real question" {
+		t.Errorf("users = %v, want only the typed message", r.users)
+	}
+}
+
+// TestGoalContinueDeferredWhenInputQueued checks that a user prompt queued
+// during the review takes precedence: the loop must not admit a continuation
+// behind it, because the review never judged that prompt.
+func TestGoalContinueDeferredWhenInputQueued(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	a, tm := newGoalTestApp(t, Options{
+		GoalJudgeFunc: func(ctx context.Context, req kit.CompleteRequest) (kit.CompleteResponse, error) {
+			close(entered)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return kit.CompleteResponse{}, ctx.Err()
+			}
+			return kit.CompleteResponse{Text: `{"verdict":"continue","reason":"keep going"}`}, nil
+		},
+	})
+	defer a.Close()
+
+	if _, err := tm.AppendSyntheticMessage(goal.Kickoff("obj"), goal.SourceKickoff, ""); err != nil {
+		t.Fatal(err)
+	}
+	a.goalRT.set(activeState("obj"))
+
+	// Simulate the prompt queued while the review runs.
+	a.mu.Lock()
+	a.queue = append(a.queue, queueItem{Prompt: "user input"})
+	a.mu.Unlock()
+
+	admitted := make(chan bool, 1)
+	go func() { admitted <- a.goalAdmitContinuation() }()
+	select {
+	case <-entered:
+	case <-time.After(20 * time.Second):
+		t.Fatal("reviewer never ran")
+	}
+	close(release)
+
+	select {
+	case ok := <-admitted:
+		if ok {
+			t.Fatal("continuation admitted behind queued user input")
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("admission never returned")
+	}
+	if st := a.GoalState(); st.Rounds != 0 {
+		t.Errorf("rounds = %d, want 0: the deferred admission must not commit", st.Rounds)
+	}
+	if got := countSource(t, tm, goal.SourceContinue); got != 0 {
+		t.Errorf("continuation entries = %d, want 0", got)
+	}
+}
+
+// TestGoalContinueSkippedInMixedBatch checks the executeBatch guard: a batch
+// that carries both a user prompt and an admitted continuation runs the
+// prompt alone, so no model turn follows the prompt unreviewed. A pure goal
+// batch still runs the continuation.
+func TestGoalContinueSkippedInMixedBatch(t *testing.T) {
+	var promptCalls, continueCalls atomic.Int32
+	a, _ := newGoalTestApp(t, Options{
+		PromptFunc: func(ctx context.Context, prompt string) (*kit.TurnResult, error) {
+			promptCalls.Add(1)
+			return &kit.TurnResult{}, nil
+		},
+		GoalContinueFunc: func(ctx context.Context) (*kit.TurnResult, error) {
+			continueCalls.Add(1)
+			return &kit.TurnResult{}, nil
+		},
+	})
+	defer a.Close()
+
+	ctx := context.Background()
+	if _, err := a.executeBatch(ctx, []queueItem{{Prompt: "user"}, {GoalContinue: true}}, nil); err != nil {
+		t.Fatalf("mixed batch: %v", err)
+	}
+	if promptCalls.Load() != 1 || continueCalls.Load() != 0 {
+		t.Fatalf("prompt calls = %d, continuation calls = %d; want 1 and 0", promptCalls.Load(), continueCalls.Load())
+	}
+
+	if _, err := a.executeBatch(ctx, []queueItem{{GoalContinue: true}}, nil); err != nil {
+		t.Fatalf("goal batch: %v", err)
+	}
+	if continueCalls.Load() != 1 {
+		t.Fatalf("continuation calls = %d, want 1 for a pure goal batch", continueCalls.Load())
+	}
+}
+
+// TestGoalSaveOrderMatchesState checks that sidecar writes complete in the
+// same order as the in-memory changes they follow: after concurrent writers
+// finish, the persisted goal must match memory, so a reopen cannot load a
+// state that a newer writer already replaced.
+func TestGoalSaveOrderMatchesState(t *testing.T) {
+	a, tm := newGoalTestApp(t, Options{})
+	defer a.Close()
+
+	rt := a.goalRT
+	const writers, ops = 8, 40
+	var wg sync.WaitGroup
+	for w := range writers {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := range ops {
+				switch i % 4 {
+				case 0:
+					rt.set(nil)
+				case 1:
+					rt.set(activeState(fmt.Sprintf("obj-%d-%d", w, i)))
+				case 2:
+					if cur := rt.Get(); cur != nil {
+						next := cur.Clone()
+						next.Reason = "touched"
+						next.UpdatedAt = goal.BumpUpdatedAt(cur.UpdatedAt, time.Now())
+						rt.setCAS(cur, next)
+					}
+				case 3:
+					if cur := rt.Get(); cur != nil {
+						rt.settle(cur, goal.StatusPaused, "touched")
+					}
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	mem := rt.Get()
+	disk := goal.OpenStore(tm.GetFilePath()).Get()
+	if (mem == nil) != (disk == nil) {
+		t.Fatalf("sidecar and memory disagree on presence: memory=%+v disk=%+v", mem, disk)
+	}
+	if mem != nil && mem.ID != disk.ID {
+		t.Fatalf("sidecar and memory disagree: memory=%+v disk=%+v", mem, disk)
 	}
 }
 

@@ -1296,6 +1296,14 @@ func (a *App) executeBatch(ctx context.Context, items []queueItem, eventFn func(
 			return result, err
 		}
 	}
+	if goalContinue && len(prompts) > 0 {
+		// Race backstop for the queue check in goalAdmitContinuation: user
+		// input landed after that check. The prompt batch runs alone and the
+		// next review includes it; running the continuation now would start a
+		// model turn the review did not judge. The committed continuation
+		// message stays in context for that batch and the following review.
+		goalContinue = false
+	}
 	if goalContinue {
 		// The goal's prompt is already in the session tree: continue from the
 		// current context instead of adding another user message.

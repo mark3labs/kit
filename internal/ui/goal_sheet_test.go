@@ -208,15 +208,19 @@ func TestGoalHistoryRendering(t *testing.T) {
 }
 
 // TestGoalUpdatedEvent checks the background event path: the indicator
-// follows the state, transitions toast, and a cleared goal closes its sheet.
+// follows the app's authoritative state, transitions toast, and a cleared
+// goal closes its sheet. A stale event snapshot must never overwrite a
+// newer state.
 func TestGoalUpdatedEvent(t *testing.T) {
-	ctrl := &stubAppController{goalState: goalStateFor(goal.StatusActive)}
+	active := goalStateFor(goal.StatusActive)
+	ctrl := &stubAppController{goalState: active}
 	m, _, _ := newTestAppModel(ctrl)
-	m.goalState = ctrl.goalState
+	m.goalState = active
 	m.openGoalSheet()
 
 	paused := goalStateFor(goal.StatusPaused)
 	paused.Reason = "Paused by the user"
+	ctrl.goalState = paused
 	m = sendMsg(m, app.GoalUpdatedEvent{State: paused})
 
 	if m.goalState == nil || m.goalState.Status != goal.StatusPaused {
@@ -227,13 +231,45 @@ func TestGoalUpdatedEvent(t *testing.T) {
 		t.Fatal("goal sheet closed on pause")
 	}
 
+	// A stale event carries the old active snapshot, but the app already
+	// moved to paused: the display must keep the authoritative state.
+	m = sendMsg(m, app.GoalUpdatedEvent{State: active})
+	if m.goalState == nil || m.goalState.Status != goal.StatusPaused {
+		t.Fatalf("stale event overwrote state: %+v", m.goalState)
+	}
+
 	// A cleared goal closes the sheet and clears the indicator.
+	ctrl.goalState = nil
 	m = sendMsg(m, app.GoalUpdatedEvent{State: nil})
 	if m.goalState != nil {
 		t.Fatalf("goalState = %+v, want nil", m.goalState)
 	}
 	if m.sheet != nil {
 		t.Fatal("cleared goal did not close the sheet")
+	}
+}
+
+// TestGoalSheetSubtitleIsLive checks that the sheet subtitle follows live
+// goal state: a resume resets the round budget, and the subtitle must not
+// stay frozen at the value from when the sheet opened.
+func TestGoalSheetSubtitleIsLive(t *testing.T) {
+	ctrl := &stubAppController{goalState: goalStateFor(goal.StatusActive)}
+	m, _, _ := newTestAppModel(ctrl)
+	m.refreshGoalState()
+	m.goalState.Rounds = 4
+	m.goalState.Status = goal.StatusPaused
+	m.openGoalSheet()
+	if m.sheet == nil || m.sheet.subtitleFn == nil {
+		t.Fatal("goal sheet did not open with a live subtitle")
+	}
+	if got := m.sheet.subtitleFn(); !strings.Contains(got, "Round 4 of 50") {
+		t.Errorf("subtitle = %q, want round 4", got)
+	}
+	// A resume resets the budget: the subtitle follows.
+	m.goalState.Status = goal.StatusActive
+	m.goalState.Rounds = 1
+	if got := m.sheet.subtitleFn(); !strings.Contains(got, "Round 1 of 50") {
+		t.Errorf("subtitle = %q, want round 1", got)
 	}
 }
 

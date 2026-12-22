@@ -39,6 +39,9 @@ type sheetAction struct {
 type sheetModal struct {
 	title    string
 	subtitle string
+	// subtitleFn, when set, replaces subtitle on every render so the sheet
+	// can show live state (the goal sheet's round budget follows resumes).
+	subtitleFn func() string
 	// maxW caps the box width.
 	maxW int
 	// body returns the body lines. Every line must be exactly width wide.
@@ -316,8 +319,12 @@ func (m *AppModel) renderSheet() string {
 
 	blank := s.bg.Render(strings.Repeat(" ", innerW))
 	header := []string{s.padLine(s.title.Render(xansi.Truncate(sh.title, innerW, "…")), innerW)}
-	if sh.subtitle != "" {
-		for l := range strings.SplitSeq(xansi.Wrap(sh.subtitle, innerW, ""), "\n") {
+	subtitle := sh.subtitle
+	if sh.subtitleFn != nil {
+		subtitle = sh.subtitleFn()
+	}
+	if subtitle != "" {
+		for l := range strings.SplitSeq(xansi.Wrap(subtitle, innerW, ""), "\n") {
 			header = append(header, s.padLine(s.subtitle.Render(l), innerW))
 		}
 	}

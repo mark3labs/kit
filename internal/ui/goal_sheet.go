@@ -56,11 +56,15 @@ func (m *AppModel) refreshGoalState() {
 
 // openGoalSheet shows the goal dialog for the current goal state.
 func (m *AppModel) openGoalSheet() {
-	m.openSheet("◆ Goal", goalSubtitle(m.goalState), sheetInfoMaxW, m.goalSheetBody)
+	m.openSheet("◆ Goal", "", sheetInfoMaxW, m.goalSheetBody)
 	if m.sheet == nil {
 		return
 	}
 	m.sheet.isGoal = true
+	// The round budget is live state: a resume resets it to 1, and the
+	// subtitle must follow instead of freezing at the value from when the
+	// sheet opened.
+	m.sheet.subtitleFn = func() string { return goalSubtitle(m.goalState) }
 	m.sheet.actions = []sheetAction{
 		{
 			binding: bind("p", "pause", "p"),

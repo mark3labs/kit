@@ -96,34 +96,37 @@ func (rt *goalRuntime) set(state *goal.State) {
 // clear that lands while the reviewer runs invalidates the stale continuation.
 func (rt *goalRuntime) setCAS(expected, next *goal.State) bool {
 	rt.mu.Lock()
+	defer rt.mu.Unlock()
 	if !goal.SameRevision(rt.state, expected) {
-		rt.mu.Unlock()
 		return false
 	}
 	rt.state = next.Clone()
 	rt.stopWaitTimerLocked()
 	rt.waitSince = time.Time{}
-	store := rt.store
-	rt.mu.Unlock()
-	if store != nil {
-		if err := store.Set(next); err != nil {
-			log.Printf("WARN goal state save failed: %v", err)
-		}
-	}
+	rt.saveLocked(next)
 	return true
 }
 
 func (rt *goalRuntime) storeState(state *goal.State) {
 	rt.mu.Lock()
+	defer rt.mu.Unlock()
 	rt.state = state.Clone()
 	rt.stopWaitTimerLocked()
 	rt.waitSince = time.Time{}
-	store := rt.store
-	rt.mu.Unlock()
-	if store != nil {
-		if err := store.Set(state); err != nil {
-			log.Printf("WARN goal state save failed: %v", err)
-		}
+	rt.saveLocked(state)
+}
+
+// saveLocked persists state; callers must hold rt.mu. The save must complete
+// in the same order as the in-memory change it follows: otherwise an older
+// save (a loop continuation, say) can land after a newer one (a user clear)
+// and write the stale state back to the sidecar, so a cleared goal would
+// load again on the next start.
+func (rt *goalRuntime) saveLocked(state *goal.State) {
+	if rt.store == nil {
+		return
+	}
+	if err := rt.store.Set(state); err != nil {
+		log.Printf("WARN goal state save failed: %v", err)
 	}
 }
 
@@ -132,9 +135,9 @@ func (rt *goalRuntime) storeState(state *goal.State) {
 // happened.
 func (rt *goalRuntime) settle(expected *goal.State, status goal.Status, reason string) bool {
 	rt.mu.Lock()
+	defer rt.mu.Unlock()
 	cur := rt.state
 	if !goal.SameRevision(cur, expected) {
-		rt.mu.Unlock()
 		return false
 	}
 	next := cur.Clone()
@@ -144,13 +147,7 @@ func (rt *goalRuntime) settle(expected *goal.State, status goal.Status, reason s
 	rt.state = next
 	rt.stopWaitTimerLocked()
 	rt.waitSince = time.Time{}
-	store := rt.store
-	rt.mu.Unlock()
-	if store != nil {
-		if err := store.Set(next); err != nil {
-			log.Printf("WARN goal state save failed: %v", err)
-		}
-	}
+	rt.saveLocked(next)
 	return true
 }
 
@@ -435,6 +432,17 @@ func (a *App) goalAdmitContinuation() bool {
 		return false
 
 	case goal.VerdictContinue:
+		// User input that arrived during the review takes precedence: its
+		// batch runs first, and the next review includes it. Admitting a
+		// continuation now would run a model turn the review did not judge.
+		// The executeBatch guard covers the race where input arrives after
+		// this check.
+		a.mu.Lock()
+		inputQueued := len(a.queue) > 0
+		a.mu.Unlock()
+		if inputQueued {
+			return false
+		}
 		stalled := goal.SameReason(st.Reason, verdict.Reason) || !round.progress
 		stalls := 0
 		if stalled {
@@ -629,6 +637,11 @@ func (a *App) scanGoalRound() goalRound {
 			case *session.MessageEntry:
 				if e.Source == goal.SourceKickoff || e.Source == goal.SourceContinue {
 					return goalRound{found: true, progress: progress, users: goal.Excerpts(users, 2000)}
+				}
+				if strings.HasPrefix(e.Source, "goal-") {
+					// A synthetic reminder: not user speech. Keep scanning
+					// past it for the round marker.
+					continue
 				}
 				msg, err := e.ToMessage()
 				if err != nil {

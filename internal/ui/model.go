@@ -7508,14 +7508,22 @@ func (m *AppModel) handleAppMessage(msg tea.Msg, cmds []tea.Cmd) (tea.Model, tea
 
 	case app.GoalUpdatedEvent:
 		previous := m.goalState
-		m.goalState = msg.State
+		// Read the authoritative state rather than trusting the event's
+		// snapshot: a newer command may have landed between the event being
+		// sent and this update being processed, and the snapshot must not
+		// overwrite it.
+		if m.appCtrl != nil {
+			m.refreshGoalState()
+		} else {
+			m.goalState = msg.State
+		}
 		if msg.Notice != "" {
 			m.printSystemMessage("◎ " + msg.Notice)
 		}
 		// Toast the loop-driven transitions the user did not ask for: the
 		// goal was met or paused while the session was working.
-		if previous != nil && msg.State != nil && previous.Status != msg.State.Status {
-			switch msg.State.Status {
+		if previous != nil && m.goalState != nil && previous.Status != m.goalState.Status {
+			switch m.goalState.Status {
 			case goal.StatusComplete:
 				cmds = append(cmds, m.showToastFor("goal", "Goal met"))
 			case goal.StatusPaused:
@@ -7523,7 +7531,7 @@ func (m *AppModel) handleAppMessage(msg tea.Msg, cmds []tea.Cmd) (tea.Model, tea
 			}
 		}
 		// A cleared goal closes its sheet.
-		if msg.State == nil && m.sheet != nil && m.sheet.isGoal {
+		if m.goalState == nil && m.sheet != nil && m.sheet.isGoal {
 			m.sheet = nil
 		}
 		m.layoutDirty = true
