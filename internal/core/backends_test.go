@@ -3,8 +3,11 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -150,6 +153,59 @@ func TestReadFindsFileThatExistsOnlyInFileSystem(t *testing.T) {
 	resp, err := NewReadTool(WithWorkDir(dir), WithFileSystem(fs)).Run(context.Background(), call(t, map[string]any{"path": "new.txt"}))
 	if err != nil || resp.IsError || !strings.Contains(resp.Content, "only in the buffer") {
 		t.Fatalf("read = %q, %v", resp.Content, err)
+	}
+}
+
+// TestReadFileSystemOffsetSkipsNoLines reads a file as the model does: it
+// follows the offset in each result until the tool gives no more offsets.
+func TestReadFileSystemOffsetSkipsNoLines(t *testing.T) {
+	nextOffset := regexp.MustCompile(`Use offset=(\d+) to continue reading`)
+	for _, tc := range []struct {
+		name            string
+		lines, lineSize int
+		limit           int
+	}{
+		{"line limit", 5000, 1, 0},
+		{"byte limit", 5000, 100, 0},
+		{"byte limit, fewer lines than the line limit", 1000, 100, 0},
+		{"byte limit with a limit argument", 1000, 100, 900},
+		{"limit argument above the line limit", 5000, 1, 3000},
+		{"no limit reached", 100, 100, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			line := strings.Repeat("x", tc.lineSize)
+			text := strings.TrimSuffix(strings.Repeat(line+"\n", tc.lines), "\n")
+			fs := &memFS{files: map[string]string{filepath.Join(dir, "a.txt"): text}}
+			tool := NewReadTool(WithWorkDir(dir), WithFileSystem(fs))
+
+			for next := 1; next <= tc.lines; {
+				resp, err := tool.Run(context.Background(), call(t, map[string]any{
+					"path": "a.txt", "offset": next, "limit": tc.limit,
+				}))
+				if err != nil || resp.IsError {
+					t.Fatalf("read = %q, %v", resp.Content, err)
+				}
+				first := next
+				for strings.Contains(resp.Content, fmt.Sprintf("%d: %s\n", next, line)) {
+					next++
+				}
+				last := next - 1
+				if last < first {
+					t.Fatalf("read with offset %d does not show line %d", first, first)
+				}
+				m := nextOffset.FindStringSubmatch(resp.Content)
+				if m == nil {
+					if last != tc.lines {
+						t.Fatalf("read shows lines %d-%d of %d and gives no offset to continue", first, last, tc.lines)
+					}
+					return
+				}
+				if offset, _ := strconv.Atoi(m[1]); offset != last+1 {
+					t.Fatalf("read shows lines %d-%d of %d and gives offset %d to continue, want %d", first, last, tc.lines, offset, last+1)
+				}
+			}
+		})
 	}
 }
 
