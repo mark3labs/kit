@@ -3,7 +3,9 @@ package core
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strconv"
+	"strings"
 
 	"charm.land/fantasy"
 )
@@ -81,11 +83,31 @@ func executeFind(ctx context.Context, call fantasy.ToolCall, workDir string) (fa
 
 func findWithFd(ctx context.Context, pattern, searchPath string, limit int) (fantasy.ToolResponse, error) {
 	fdArgs := []string{
-		"--glob", pattern,
+		"--glob",
 		"--hidden",
 		"--max-results", strconv.Itoa(limit),
-		".", // search current or specified path
 	}
+
+	pattern, hasDir := splitFindPattern(pattern)
+	if hasDir {
+		// With --full-path, fd matches the absolute path, with symlinks in
+		// the search directory resolved.
+		root, err := filepath.Abs(searchPath)
+		if err == nil {
+			root, err = filepath.EvalSymlinks(root)
+		}
+		if err != nil {
+			return fantasy.ToolResponse{}, fmt.Errorf("fd failed: %w", err)
+		}
+		// fd ignores case when the pattern has no uppercase letter. The
+		// letters of the search directory must not change that.
+		if pattern == strings.ToLower(pattern) {
+			fdArgs = append(fdArgs, "--ignore-case")
+		}
+		fdArgs = append(fdArgs, "--full-path")
+		pattern = globQuote(strings.TrimSuffix(filepath.ToSlash(root), "/")) + "/" + pattern
+	}
+	fdArgs = append(fdArgs, pattern, ".") // search current or specified path
 
 	res := runCommandBoundedLines(ctx, "fd", searchPath, fdArgs, limit, defaultMaxBytes, defaultMaxLineLen)
 	if res.err != nil {
@@ -101,7 +123,14 @@ func findWithFd(ctx context.Context, pattern, searchPath string, limit int) (fan
 
 func findWithFind(ctx context.Context, pattern, searchPath string, limit int) (fantasy.ToolResponse, error) {
 	// Use find with -name for simple patterns
+	pattern, hasDir := splitFindPattern(pattern)
 	findArgs := []string{searchPath, "-name", pattern, "-type", "f"}
+	if hasDir {
+		// In find -path, "*" also matches "/", so use -regex. It matches the
+		// whole path, which starts with searchPath.
+		root := strings.TrimSuffix(searchPath, "/")
+		findArgs = []string{searchPath, "-regex", findRegexQuote(root) + "/" + globToFindRegex(pattern), "-type", "f"}
+	}
 
 	res := runCommandBoundedLines(ctx, "find", "", findArgs, limit, defaultMaxBytes, defaultMaxLineLen)
 	if res.lines == 0 {
@@ -109,4 +138,78 @@ func findWithFind(ctx context.Context, pattern, searchPath string, limit int) (f
 	}
 
 	return fantasy.NewTextResponse(formatBoundedOutput(res)), nil
+}
+
+// splitFindPattern reports whether pattern must match the path relative to the
+// search directory, and not only the file name. It removes a leading "**/"
+// that is the only directory part: "**/*.json" finds the same files as "*.json".
+func splitFindPattern(pattern string) (string, bool) {
+	if name := strings.TrimPrefix(pattern, "**/"); name != "" && !strings.Contains(name, "/") {
+		return name, false
+	}
+	return pattern, true
+}
+
+// globQuote returns a glob that matches path literally.
+func globQuote(path string) string {
+	var b strings.Builder
+	for _, c := range []byte(path) {
+		if strings.IndexByte(`*?[]{}\`, c) >= 0 {
+			b.WriteString("[" + string(rune(c)) + "]")
+		} else {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+// findRegexQuote returns a find -regex pattern that matches s literally. GNU
+// and BSD find use different regex syntaxes; the result is valid in both.
+func findRegexQuote(s string) string {
+	var b strings.Builder
+	for _, c := range []byte(s) {
+		switch c {
+		case '.', '*', '+', '?', '$', '[', ']':
+			b.WriteString("[" + string(rune(c)) + "]")
+		case '^', '\\':
+			b.WriteString(`\` + string(rune(c)))
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+// globToFindRegex converts a glob to a find -regex pattern. As in fd, "*" and
+// "?" do not match "/", and "**" as a whole path element matches any number of
+// directories, also none.
+func globToFindRegex(glob string) string {
+	var b strings.Builder
+	for i := 0; i < len(glob); i++ {
+		rest := glob[i:]
+		atStart := i == 0 || glob[i-1] == '/'
+		switch {
+		case atStart && strings.HasPrefix(rest, "**/"):
+			b.WriteString(`\([^/]*/\)*`)
+			i += len("**/") - 1
+		case atStart && rest == "**":
+			b.WriteString(".*")
+			i++
+		case rest[0] == '*':
+			b.WriteString("[^/]*")
+		case rest[0] == '?':
+			b.WriteString("[^/]")
+		case rest[0] == '[' && len(rest) > 2 && strings.Contains(rest[2:], "]"):
+			end := 2 + strings.Index(rest[2:], "]")
+			class := rest[1:end]
+			if class[0] == '!' {
+				class = "^" + class[1:]
+			}
+			b.WriteString("[" + class + "]")
+			i += end
+		default:
+			b.WriteString(findRegexQuote(rest[:1]))
+		}
+	}
+	return b.String()
 }
