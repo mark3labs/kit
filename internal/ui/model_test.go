@@ -9,6 +9,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/mark3labs/kit/internal/app"
+	"github.com/mark3labs/kit/internal/goal"
 	"github.com/mark3labs/kit/internal/message"
 	"github.com/mark3labs/kit/internal/ui/core"
 	kit "github.com/mark3labs/kit/pkg/kit"
@@ -31,6 +32,14 @@ type stubAppController struct {
 	// a successful KillSubagent.
 	subagents []kit.RunningSubagent
 	killed    []string
+
+	// goalState backs GoalState; goalCalls records the argument text passed
+	// to RunGoalCommand, goalErr forces the failure path, and goalNotice is
+	// the transcript notice the result carries (like a kickoff's).
+	goalState  *goal.State
+	goalCalls  []string
+	goalErr    error
+	goalNotice string
 
 	// hasSession controls whether SessionSnapshot reports an active session,
 	// and sessionHistory is what SessionHistory returns for it.
@@ -165,6 +174,18 @@ func (s *stubAppController) KillSubagent(id string) bool {
 		}
 	}
 	return false
+}
+
+func (s *stubAppController) GoalState() *goal.State {
+	return s.goalState
+}
+
+func (s *stubAppController) RunGoalCommand(args string) (app.GoalCommandResult, error) {
+	s.goalCalls = append(s.goalCalls, args)
+	if s.goalErr != nil {
+		return app.GoalCommandResult{}, s.goalErr
+	}
+	return app.GoalCommandResult{State: s.goalState, Notice: s.goalNotice}, nil
 }
 
 // --------------------------------------------------------------------------

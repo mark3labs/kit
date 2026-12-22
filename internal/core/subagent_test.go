@@ -173,7 +173,8 @@ func TestSpawnContext_PropagatesCancellationWhileRunning(t *testing.T) {
 
 	// Prove the execute function unblocks.
 	select {
-	case <-errCh:
+	case err := <-errCh:
+		_ = err
 	case <-time.After(500 * time.Millisecond):
 		t.Fatal("executeSubagent did not unblock after cancellation")
 	}

@@ -26,6 +26,10 @@ type queueItem struct {
 	Prompt   string
 	Files    []kit.LLMFilePart
 	JobsOnly bool
+	// GoalContinue marks a turn whose prompt is already in the session tree
+	// (a goal kickoff or continuation): the run continues from the current
+	// context instead of appending another user message.
+	GoalContinue bool
 }
 
 // ErrAgentBusy is returned when an operation cannot proceed because the agent
@@ -143,6 +147,11 @@ type App struct {
 	jobForwardOnce      sync.Once
 	jobsPending         bool
 	stepMu              sync.Mutex
+
+	// goalMu guards goalRT, which is rebound whenever the session changes.
+	// See internal/app/goal.go.
+	goalMu sync.Mutex
+	goalRT *goalRuntime
 }
 
 // New creates a new App with the provided options and pre-loaded messages.
@@ -165,6 +174,9 @@ func New(opts Options, initialMessages []kit.LLMMessage) *App {
 	// A session resumed at startup (--continue, --session) already fills
 	// part of the context window. Show that now, not after the first turn.
 	a.syncContextEstimate()
+	// Bind the goal runtime to the session and load any stored goal.
+	a.goalRT = &goalRuntime{}
+	a.initGoalRuntime()
 	return a
 }
 
@@ -549,6 +561,9 @@ func (a *App) SwitchTreeSession(ts *session.TreeManager) {
 		a.store.Replace(ts.GetLLMMessages())
 		a.syncContextEstimate()
 	}
+	// A goal belongs to its session: rebind the runtime so the new session
+	// loads its own stored goal (usually none).
+	a.initGoalRuntime()
 }
 
 // RunningSubagents returns the in-process subagents that are running now,
@@ -1038,17 +1053,20 @@ func (a *App) drainQueue(first queueItem) {
 		// Notify UI: all queued messages have been consumed into this batch.
 		a.sendEvent(QueueUpdatedEvent{Length: 0})
 
+		// A durable goal reminder keeps the objective in context across
+		// compactions: inject it before the batch when the active context
+		// lost it. No-op without an active goal.
+		a.goalMaybeRemind()
+
 		// Process all collected items as a single batch
 		a.runQueueBatch(items)
 
-		// Collect unconsumed steer messages and newly queued prompts, and
-		// clear busy if there is nothing left, all in one critical
-		// section. Steer messages arrive here when the user steered
-		// during a text-only response (no tool calls, so PrepareStep
-		// didn't fire for a second step) or while no generation was
-		// running. SteerWithFiles injects while holding a.mu, so no steer
-		// message can arrive between this check and the busy=false
-		// transition and then be stranded.
+		// Collect unconsumed steer messages and newly queued prompts. Steer
+		// messages arrive here when the user steered during a text-only
+		// response (no tool calls, so PrepareStep didn't fire for a second
+		// step) or while no generation was running. SteerWithFiles injects
+		// while holding a.mu, so no steer message can arrive between this
+		// check and the busy=false transition and then be stranded.
 		a.mu.Lock()
 		steerItems := a.drainSteerItemsLocked()
 		if len(steerItems) > 0 {
@@ -1066,13 +1084,52 @@ func (a *App) drainQueue(first queueItem) {
 			// cannot write into it.
 			items = a.queue
 			a.queue = nil
-		} else {
-			a.setBusyLocked(false)
 		}
 		a.mu.Unlock()
 
 		if len(steerItems) > 0 {
 			// Notify UI about the consumed steer messages.
+			a.sendEvent(SteerConsumedEvent{})
+		}
+
+		// The session is about to go idle: an active goal may admit a
+		// continuation to keep this execution working, the same way a queued
+		// prompt does. The review runs while busy is still held, so user
+		// input arriving meanwhile queues behind it and the goal's revision
+		// guard catches any state change the review missed.
+		steerAgain := false
+		if !hasMore && a.goalAdmitContinuation() {
+			a.mu.Lock()
+			a.queue = append(a.queue, queueItem{GoalContinue: true})
+			items = a.queue
+			a.queue = nil
+			hasMore = true
+			a.mu.Unlock()
+		}
+
+		a.mu.Lock()
+		if !hasMore {
+			// Re-check before releasing the agent: input, steering, or job
+			// notifications may have arrived while the goal review ran.
+			if moreSteer := a.drainSteerItemsLocked(); len(moreSteer) > 0 {
+				a.queue = append(moreSteer, a.queue...)
+				steerAgain = true
+			}
+			if a.jobsPending && !a.closed {
+				a.queue = append(a.queue, queueItem{JobsOnly: true})
+				a.jobsPending = false
+			}
+			if len(a.queue) > 0 {
+				items = a.queue
+				a.queue = nil
+				hasMore = true
+			} else {
+				a.setBusyLocked(false)
+			}
+		}
+		a.mu.Unlock()
+
+		if steerAgain {
 			a.sendEvent(SteerConsumedEvent{})
 		}
 
@@ -1116,6 +1173,9 @@ func (a *App) runQueueBatch(items []queueItem) {
 		return
 	}
 
+	// Anything that runs restarts the goal's wait-limit clock.
+	a.goalClearWait()
+
 	// Create a per-step cancellable context.
 	stepCtx, cancel := context.WithCancel(a.rootCtx)
 	a.mu.Lock()
@@ -1150,9 +1210,17 @@ func (a *App) runQueueBatch(items []queueItem) {
 			if ts := a.opts.TreeSession; ts != nil {
 				a.store.Replace(ts.GetLLMMessages())
 			}
+			// A user cancel stops an active goal. Shutdown keeps the goal
+			// active: the boot check pauses it on the next start.
+			if a.rootCtx.Err() == nil {
+				a.goalPauseActive("Stopped by the user")
+			}
 			a.sendEvent(StepCancelledEvent{})
 			return
 		}
+		// A failed execution stops an active goal too: nothing will wake the
+		// loop to continue it.
+		a.goalPauseActive(fmt.Sprintf("The session failed: %v", err))
 		a.sendEvent(StepErrorEvent{Err: err})
 		return
 	}
@@ -1191,8 +1259,14 @@ func (a *App) executeBatch(ctx context.Context, items []queueItem, eventFn func(
 	var prompts []string
 	var files []kit.LLMFilePart
 	jobsOnly := true
+	goalContinue := false
 	for _, item := range items {
-		if !item.JobsOnly {
+		switch {
+		case item.JobsOnly:
+		case item.GoalContinue:
+			jobsOnly = false
+			goalContinue = true
+		default:
 			jobsOnly = false
 			prompts = append(prompts, item.Prompt)
 			files = append(files, item.Files...)
@@ -1201,19 +1275,52 @@ func (a *App) executeBatch(ctx context.Context, items []queueItem, eventFn func(
 	if jobsOnly {
 		return a.executeTurns(ctx, "", eventFn, false, nil)
 	}
-	if len(prompts) == 1 {
-		return a.executePrompt(ctx, prompts[0], eventFn, files, false)
+	var result *kit.TurnResult
+	var err error
+	if len(prompts) > 0 {
+		if len(prompts) == 1 {
+			result, err = a.executePrompt(ctx, prompts[0], eventFn, files, false)
+		} else {
+			result, err = a.executeTurns(ctx, prompts[len(prompts)-1], eventFn, false, func() (*kit.TurnResult, error) {
+				if a.opts.PromptFunc != nil {
+					return a.opts.PromptFunc(ctx, prompts[0])
+				}
+				if len(files) > 0 {
+					// Keep all queued text and attachments in one user message.
+					return a.opts.Kit.PromptResultWithFiles(ctx, strings.Join(prompts, "\n\n"), files)
+				}
+				return a.opts.Kit.PromptResultWithMessages(ctx, prompts)
+			})
+		}
+		if err != nil {
+			return result, err
+		}
 	}
-	return a.executeTurns(ctx, prompts[len(prompts)-1], eventFn, false, func() (*kit.TurnResult, error) {
-		if a.opts.PromptFunc != nil {
-			return a.opts.PromptFunc(ctx, prompts[0])
+	if goalContinue && len(prompts) > 0 {
+		// Race backstop for the queue check in goalAdmitContinuation: user
+		// input landed after that check. The prompt batch runs alone and the
+		// next review includes it; running the continuation now would start a
+		// model turn the review did not judge. The committed continuation
+		// message stays in context for that batch and the following review.
+		goalContinue = false
+	}
+	if goalContinue {
+		// The goal's prompt is already in the session tree: continue from the
+		// current context instead of adding another user message.
+		continuation, cerr := a.executeTurns(ctx, "[goal]", eventFn, false, func() (*kit.TurnResult, error) {
+			if a.opts.GoalContinueFunc != nil {
+				return a.opts.GoalContinueFunc(ctx)
+			}
+			return a.opts.Kit.ContinueResult(ctx)
+		})
+		if continuation != nil {
+			result = continuation
 		}
-		if len(files) > 0 {
-			// Keep all queued text and attachments in one user message.
-			return a.opts.Kit.PromptResultWithFiles(ctx, strings.Join(prompts, "\n\n"), files)
+		if cerr != nil {
+			return result, cerr
 		}
-		return a.opts.Kit.PromptResultWithMessages(ctx, prompts)
-	})
+	}
+	return result, nil
 }
 
 // executeTurns keeps prompt and continuation events in one serialized app step.

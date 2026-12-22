@@ -59,6 +59,21 @@ type Options struct {
 	// RunReadyJobsFunc replaces the nonblocking interactive SDK drain in tests.
 	RunReadyJobsFunc func(context.Context) (*kit.TurnResult, error)
 
+	// GoalContinueFunc replaces Kit.ContinueResult in tests: it runs the
+	// model on the session's current context without adding a user message.
+	// Goal continuations use it. Must not be set in production.
+	GoalContinueFunc func(ctx context.Context) (*kit.TurnResult, error)
+
+	// GoalJudgeFunc replaces Kit.ExecuteCompletion in tests: the goal
+	// reviewer's one-shot, tool-less completion. Must not be set in
+	// production.
+	GoalJudgeFunc func(ctx context.Context, req kit.CompleteRequest) (kit.CompleteResponse, error)
+
+	// GoalCompactFunc replaces the compaction the goal reviewer triggers
+	// when its request overflows the context, in tests. Must not be set in
+	// production.
+	GoalCompactFunc func(ctx context.Context) error
+
 	// TreeSession is the tree-structured JSONL session manager. When non-nil,
 	// conversation history is persisted as an append-only JSONL tree and tree
 	// navigation (/tree, /fork) is enabled.

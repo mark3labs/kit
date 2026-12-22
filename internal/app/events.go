@@ -3,6 +3,7 @@ package app
 import (
 	"time"
 
+	"github.com/mark3labs/kit/internal/goal"
 	kit "github.com/mark3labs/kit/pkg/kit"
 )
 
@@ -184,6 +185,15 @@ type StepErrorEvent struct {
 // cut off the agent message where it was, and return to input state without
 // displaying an error.
 type StepCancelledEvent struct{}
+
+// GoalUpdatedEvent is sent when a session's goal changes: set, paused,
+// resumed, completed, or cleared. State is a snapshot of the new goal, or nil
+// when the goal was cleared. Notice, when non-empty, is a one-line transcript
+// notice to print (a kickoff shows "Goal: <objective>").
+type GoalUpdatedEvent struct {
+	State  *goal.State
+	Notice string
+}
 
 // QueueUpdatedEvent is sent whenever the message queue length changes.
 // The TUI uses this to update the queue badge display.
@@ -451,6 +461,7 @@ func (ResponseCompleteEvent) isAppEvent()   {}
 func (StepCompleteEvent) isAppEvent()       {}
 func (StepErrorEvent) isAppEvent()          {}
 func (StepCancelledEvent) isAppEvent()      {}
+func (GoalUpdatedEvent) isAppEvent()        {}
 func (QueueUpdatedEvent) isAppEvent()       {}
 func (SpinnerEvent) isAppEvent()            {}
 func (MessageCreatedEvent) isAppEvent()     {}

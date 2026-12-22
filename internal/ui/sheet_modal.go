@@ -16,6 +16,16 @@ import (
 	"github.com/mark3labs/kit/internal/ui/style"
 )
 
+// sheetAction is a single-key command an open sheet answers to. The goal
+// sheet uses them for pause, resume, and clear; other sheets stay read-only.
+type sheetAction struct {
+	binding key.Binding
+	// enabled reports whether the action applies right now. A nil enabled
+	// means the action is always available.
+	enabled func() bool
+	run     func()
+}
+
 // sheetModal is a scrollable read-only sheet composited over the transcript.
 // /help and the info commands (/tools, /servers, /usage, /session,
 // /shortcuts, /jobs) show their content in it.
@@ -29,10 +39,18 @@ import (
 type sheetModal struct {
 	title    string
 	subtitle string
+	// subtitleFn, when set, replaces subtitle on every render so the sheet
+	// can show live state (the goal sheet's round budget follows resumes).
+	subtitleFn func() string
 	// maxW caps the box width.
 	maxW int
 	// body returns the body lines. Every line must be exactly width wide.
 	body func(width int, s helpStyles) []string
+	// actions are the single-key commands the sheet answers to, in footer
+	// order. Empty for the read-only sheets.
+	actions []sheetAction
+	// isGoal marks the goal sheet, so a cleared goal can close it.
+	isGoal bool
 
 	scrollOff int
 	// pageSize and maxOff come from the last render; the key handler pages
@@ -97,9 +115,20 @@ func (m *AppModel) updateSheet(msg tea.Msg) (handled bool, cmd tea.Cmd) {
 	sh := m.sheet
 	switch msg := msg.(type) {
 	case tea.KeyPressMsg:
-		switch {
-		case key.Matches(msg, sheetKeys.Close):
+		if key.Matches(msg, sheetKeys.Close) {
 			m.sheet = nil
+			return true, nil
+		}
+		for _, action := range sh.actions {
+			if action.enabled != nil && !action.enabled() {
+				continue
+			}
+			if key.Matches(msg, action.binding) {
+				action.run()
+				return true, nil
+			}
+		}
+		switch {
 		case key.Matches(msg, sheetKeys.Up):
 			sh.scrollBy(-1)
 		case key.Matches(msg, sheetKeys.Down):
@@ -290,8 +319,12 @@ func (m *AppModel) renderSheet() string {
 
 	blank := s.bg.Render(strings.Repeat(" ", innerW))
 	header := []string{s.padLine(s.title.Render(xansi.Truncate(sh.title, innerW, "…")), innerW)}
-	if sh.subtitle != "" {
-		for l := range strings.SplitSeq(xansi.Wrap(sh.subtitle, innerW, ""), "\n") {
+	subtitle := sh.subtitle
+	if sh.subtitleFn != nil {
+		subtitle = sh.subtitleFn()
+	}
+	if subtitle != "" {
+		for l := range strings.SplitSeq(xansi.Wrap(subtitle, innerW, ""), "\n") {
 			header = append(header, s.padLine(s.subtitle.Render(l), innerW))
 		}
 	}
@@ -353,14 +386,20 @@ func (m *AppModel) sheetFooter(scrollable bool, total, viewH, width int, s helpS
 		return hint(hb.Key, hb.Desc)
 	}
 	sep := s.hintDesc.Render("   ")
+	sh := m.sheet
 	var parts []string
 	if scrollable {
 		parts = append(parts, bindingHint(sheetKeys.Up), bindingHint(sheetKeys.Down), bindingHint(sheetKeys.PageDown))
 	}
+	for _, action := range sh.actions {
+		if action.enabled != nil && !action.enabled() {
+			continue
+		}
+		parts = append(parts, bindingHint(action.binding))
+	}
 	parts = append(parts, hint("drag", "copy"), bindingHint(sheetKeys.Close))
 	left := strings.Join(parts, sep)
 
-	sh := m.sheet
 	right := ""
 	switch {
 	case sh.copied > 0:
