@@ -784,11 +784,6 @@ func TestGoalContinueDeferredWhenInputQueued(t *testing.T) {
 	}
 	a.goalRT.set(activeState("obj"))
 
-	// Simulate the prompt queued while the review runs.
-	a.mu.Lock()
-	a.queue = append(a.queue, queueItem{Prompt: "user input"})
-	a.mu.Unlock()
-
 	admitted := make(chan bool, 1)
 	go func() { admitted <- a.goalAdmitContinuation() }()
 	select {
@@ -796,6 +791,12 @@ func TestGoalContinueDeferredWhenInputQueued(t *testing.T) {
 	case <-time.After(20 * time.Second):
 		t.Fatal("reviewer never ran")
 	}
+	// The prompt arrives while the review runs: the queue check must happen
+	// after the judge, not before it. A check that only ran before the
+	// review would see an empty queue here and admit the continuation.
+	a.mu.Lock()
+	a.queue = append(a.queue, queueItem{Prompt: "user input"})
+	a.mu.Unlock()
 	close(release)
 
 	select {
@@ -891,9 +892,19 @@ func TestGoalSaveOrderMatchesState(t *testing.T) {
 	if (mem == nil) != (disk == nil) {
 		t.Fatalf("sidecar and memory disagree on presence: memory=%+v disk=%+v", mem, disk)
 	}
-	if mem != nil && mem.ID != disk.ID {
+	// Compare the full persisted revision: an older revision of the same
+	// goal (same ID, stale status or round count) must also be caught.
+	if mem != nil && !sameGoalRevision(mem, disk) {
 		t.Fatalf("sidecar and memory disagree: memory=%+v disk=%+v", mem, disk)
 	}
+}
+
+// sameGoalRevision reports whether two states are the same persisted
+// revision: every field matches, with UpdatedAt compared as an instant.
+func sameGoalRevision(a, b *goal.State) bool {
+	return a.ID == b.ID && a.Objective == b.Objective && a.Status == b.Status &&
+		a.Reason == b.Reason && a.Rounds == b.Rounds && a.MaxRounds == b.MaxRounds &&
+		a.Stalls == b.Stalls && a.Boot == b.Boot && a.UpdatedAt.Equal(b.UpdatedAt)
 }
 
 // TestGoalStateChangesDuringReviewAbort checks the revision guard: a pause
