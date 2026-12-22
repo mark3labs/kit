@@ -79,101 +79,172 @@ func ListAllSessions() ([]SessionInfo, error) {
 		return nil, fmt.Errorf("failed to read sessions directory: %w", err)
 	}
 
-	// Gather every file first and extract them in one worker pool. A pool
-	// per directory left most workers idle: typical users have hundreds of
-	// directories holding a handful of sessions each.
-	var paths []string
+	dirPaths := make([]string, 0, len(dirs))
 	for _, dir := range dirs {
 		if !dir.IsDir() {
 			continue
 		}
-		dirPaths, err := sessionPathsInDir(filepath.Join(sessionsRoot, dir.Name()))
-		if err != nil {
-			continue // skip unreadable directories
-		}
-		paths = append(paths, dirPaths...)
+		dirPaths = append(dirPaths, filepath.Join(sessionsRoot, dir.Name()))
 	}
 
-	return sessionInfos(paths), nil
+	return listSessionsInDirs(dirPaths), nil
 }
 
 // listSessionsInDir reads all .jsonl files in a directory and extracts session info.
 // Empty sessions (no messages) are automatically cleaned up and not returned.
 func listSessionsInDir(dir string) ([]SessionInfo, error) {
-	paths, err := sessionPathsInDir(dir)
-	if err != nil {
-		return nil, err
-	}
-	return sessionInfos(paths), nil
-}
-
-// sessionPathsInDir returns the .jsonl session files in dir, or nil if dir
-// does not exist.
-func sessionPathsInDir(dir string) ([]string, error) {
-	entries, err := os.ReadDir(dir)
-	if os.IsNotExist(err) {
-		return nil, nil
-	}
-	if err != nil {
+	if _, err := os.Stat(dir); err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
 		return nil, fmt.Errorf("failed to read directory %s: %w", dir, err)
 	}
-	paths := make([]string, 0, len(entries))
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".jsonl") {
-			continue
-		}
-		paths = append(paths, filepath.Join(dir, entry.Name()))
-	}
-	return paths, nil
+	return listSessionsInDirs([]string{dir}), nil
 }
 
-// sessionInfos extracts session info from every path, newest first.
-// Unreadable or malformed files are skipped. Empty sessions (no messages)
-// are deleted and not returned.
+// listSessionsInDirs discovers and extracts session metadata across dirs.
+// Each directory carries a compact on-disk index (.session-index.v1) keyed by
+// file name and validated against (size, mtime), so unchanged historical files
+// are never opened or parsed again. Any new or modified files are extracted in
+// parallel across a single worker pool and persisted back into their directory
+// indexes.
 //
-// Extraction is parallelized across a worker pool because each file needs
-// a full JSONL scan to compute MessageCount; for users with many sessions
-// this is the dominant cost of opening the session picker.
-func sessionInfos(paths []string) []SessionInfo {
-	results := make([]*SessionInfo, len(paths))
+// Unreadable or malformed files are skipped. Empty sessions (no messages) are
+// deleted (unless currently locked) and not returned.
+func listSessionsInDirs(dirs []string) []SessionInfo {
+	scanned := scanSessionDirs(dirs)
 
-	// Worker pool sized to GOMAXPROCS, capped to avoid thrashing for tiny lists.
-	workers := max(min(runtime.GOMAXPROCS(0), len(paths)), 1)
+	type extractJob struct {
+		dirIdx int
+		file   sessionFileStat
+	}
 
-	var wg sync.WaitGroup
-	jobs := make(chan int, len(paths))
-	for range workers {
-		wg.Go(func() {
-			for i := range jobs {
-				info, err := extractSessionInfo(paths[i])
-				if err != nil {
-					continue // skip malformed session files
+	var jobs []extractJob
+	totalFiles := 0
+	for i, d := range scanned {
+		totalFiles += len(d.files)
+		for _, f := range d.files {
+			if c, ok := d.cached[f.name]; ok && c.size == f.size && c.modTimeNS == f.modTimeNS {
+				continue
+			}
+			jobs = append(jobs, extractJob{dirIdx: i, file: f})
+		}
+	}
+
+	// Extract only cache misses in parallel across a single worker pool.
+	extracted := make([]*SessionInfo, len(jobs))
+	if len(jobs) > 0 {
+		workers := max(min(runtime.GOMAXPROCS(0), len(jobs)), 1)
+		ch := make(chan int, len(jobs))
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Go(func() {
+				for idx := range ch {
+					info, err := extractSessionInfo(jobs[idx].file.path)
+					if err != nil {
+						continue // skip malformed session files
+					}
+					extracted[idx] = info
 				}
-				results[i] = info
-			}
-		})
+			})
+		}
+		for i := range jobs {
+			ch <- i
+		}
+		close(ch)
+		wg.Wait()
 	}
-	for i := range paths {
-		jobs <- i
-	}
-	close(jobs)
-	wg.Wait()
 
-	sessions := make([]SessionInfo, 0, len(results))
-	for i, info := range results {
-		if info == nil {
-			continue
+	// Group freshly extracted results by directory index so we can merge them
+	// into each directory's index cleanly.
+	freshByDir := make([]map[string]*SessionInfo, len(scanned))
+	for i, job := range jobs {
+		if freshByDir[job.dirIdx] == nil {
+			freshByDir[job.dirIdx] = make(map[string]*SessionInfo)
 		}
-		// Clean up and skip empty sessions (no messages), unless the session
-		// is currently open/locked (for example, a newly created ACP session
-		// before its first prompt).
-		if info.MessageCount == 0 {
-			if !isSessionLocked(paths[i]) {
-				_ = os.Remove(paths[i])
+		freshByDir[job.dirIdx][job.file.name] = extracted[i]
+	}
+
+	// Write updated indexes in parallel when many directories were rebuilt
+	// (for example on the first ListAllSessions call after upgrading).
+	type saveJob struct {
+		dir     string
+		entries map[string]indexedSession
+	}
+	var saves []saveJob
+
+	sessions := make([]SessionInfo, 0, totalFiles)
+	for i, d := range scanned {
+		if len(d.files) == 0 {
+			if len(d.cached) > 0 {
+				saves = append(saves, saveJob{dir: d.dir, entries: nil})
 			}
 			continue
 		}
-		sessions = append(sessions, *info)
+
+		fresh := freshByDir[i]
+		dirty := len(fresh) > 0
+		nextIndex := make(map[string]indexedSession, len(d.files))
+
+		for _, f := range d.files {
+			var info *SessionInfo
+			if c, ok := d.cached[f.name]; ok && c.size == f.size && c.modTimeNS == f.modTimeNS {
+				infoCopy := c.info
+				info = &infoCopy
+			} else if fresh != nil {
+				info = fresh[f.name]
+			}
+
+			if info == nil {
+				continue
+			}
+
+			// Clean up and skip empty sessions (no messages), unless the session
+			// is currently open/locked (for example, a newly created ACP session
+			// before its first prompt). Never cache 0-message sessions so a
+			// subsequent listing can clean them up once the lock is released.
+			if info.MessageCount == 0 {
+				if !isSessionLocked(f.path) {
+					_ = os.Remove(f.path)
+				}
+				continue
+			}
+
+			nextIndex[f.name] = indexedSession{
+				size:      f.size,
+				modTimeNS: f.modTimeNS,
+				info:      *info,
+			}
+			sessions = append(sessions, *info)
+		}
+
+		// Also rewrite the index if stale entries (deleted files) were pruned.
+		if !dirty && len(nextIndex) != len(d.cached) {
+			dirty = true
+		}
+		if dirty {
+			saves = append(saves, saveJob{dir: d.dir, entries: nextIndex})
+		}
+	}
+
+	if len(saves) == 1 {
+		saveDirIndex(saves[0].dir, saves[0].entries)
+	} else if len(saves) > 1 {
+		workers := max(min(runtime.GOMAXPROCS(0), len(saves)), 1)
+		ch := make(chan int, len(saves))
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Go(func() {
+				for idx := range ch {
+					saveDirIndex(saves[idx].dir, saves[idx].entries)
+				}
+			})
+		}
+		for i := range saves {
+			ch <- i
+		}
+		close(ch)
+		wg.Wait()
 	}
 
 	// Sort by modification time, newest first.
@@ -204,6 +275,9 @@ func extractSessionInfo(path string) (*SessionInfo, error) {
 	// unless it has to be: everything this function needs from an entry
 	// sits in its first few fields, ahead of the (potentially huge) parts
 	// array. See scanEntryHead.
+	// scanEntryHead reads the head fields without allocations in the common
+	// case where Kit wrote them as plain JSON strings in standard order.
+	// See scanEntryHeadFast / scanEntryHead.
 	reader := bufio.NewReaderSize(f, sessionScanBufSize)
 	lineNum := 0
 	var lastTimestamp time.Time
@@ -278,7 +352,15 @@ func extractSessionInfo(path string) (*SessionInfo, error) {
 
 		head, ok := scanEntryHead(line)
 		wantPreview := info.FirstMessage == ""
-		needFull := !ok || (wantPreview && head.Type == EntryTypeMessage && head.Role == "user")
+		// Try extracting the first user message preview directly from the
+		// prefix buffer before deciding whether we have to retain a multi-MB
+		// line in memory (e.g. a user message that also carries inline images).
+		var fastPreview string
+		haveFastPreview := false
+		if ok && wantPreview && head.Type == EntryTypeMessage && head.Role == "user" {
+			fastPreview, haveFastPreview = extractTextPreviewFast(line)
+		}
+		needFull := !ok || (wantPreview && !haveFastPreview && head.Type == EntryTypeMessage && head.Role == "user")
 		full, last, err := finish(needFull)
 		if err != nil {
 			return nil, err
@@ -288,6 +370,12 @@ func extractSessionInfo(path string) (*SessionInfo, error) {
 			// or a head longer than the buffer): parse the whole line.
 			if err := json.Unmarshal(full, &head); err != nil {
 				continue
+			}
+			// Re-check preview extraction on the full line if the fallback
+			// decoded a first user message (e.g. "parts" appeared before
+			// "role").
+			if wantPreview && head.Type == EntryTypeMessage && head.Role == "user" {
+				haveFastPreview = false
 			}
 		} else if last != '}' {
 			// A torn line (e.g. a crash mid-write) is not a whole JSON
@@ -304,11 +392,15 @@ func extractSessionInfo(path string) (*SessionInfo, error) {
 			info.MessageCount++
 			// Capture first user message as preview.
 			if head.Role == "user" && wantPreview {
-				var msgEntry struct {
-					Parts json.RawMessage `json:"parts"`
-				}
-				if err := json.Unmarshal(full, &msgEntry); err == nil {
-					info.FirstMessage = extractTextPreview(msgEntry.Parts)
+				if haveFastPreview {
+					info.FirstMessage = fastPreview
+				} else {
+					var msgEntry struct {
+						Parts json.RawMessage `json:"parts"`
+					}
+					if err := json.Unmarshal(full, &msgEntry); err == nil {
+						info.FirstMessage = extractTextPreview(msgEntry.Parts)
+					}
 				}
 			}
 		case EntryTypeSessionInfo:
@@ -372,9 +464,130 @@ func (h *entryHead) complete(haveType, haveTS, haveRole, haveName bool) bool {
 //
 // ok is false if the head could not be read from line (a prefix cut short,
 // fields in an unexpected order past the prefix, or malformed JSON); the
-// caller then falls back to decoding the complete line. Each value is
-// decoded with json.Unmarshal, so the results match a full decode.
+// caller then falls back to decoding the complete line.
 func scanEntryHead(line []byte) (h entryHead, ok bool) {
+	if h, ok := scanEntryHeadFast(line); ok {
+		return h, true
+	}
+	return scanEntryHeadSlow(line)
+}
+
+// scanEntryHeadFast parses the leading flat string fields of a compact JSON
+// object without allocating a jsontext.Decoder or calling json.Unmarshal per
+// field. It handles standard Kit entries (no escapes in type/id/parent_id/
+// timestamp/role/name, flat string values ahead of "parts") and bails out to
+// scanEntryHeadSlow on any unexpected whitespace, escape sequence, or complex
+// value.
+func scanEntryHeadFast(line []byte) (h entryHead, ok bool) {
+	i := 0
+	n := len(line)
+	for i < n && (line[i] == ' ' || line[i] == '\t') {
+		i++
+	}
+	if i >= n || line[i] != '{' {
+		return entryHead{}, false
+	}
+	i++
+
+	var haveType, haveTS, haveRole, haveName bool
+	for !h.complete(haveType, haveTS, haveRole, haveName) {
+		for i < n && (line[i] == ' ' || line[i] == '\t') {
+			i++
+		}
+		if i >= n {
+			return entryHead{}, false
+		}
+		if line[i] == '}' {
+			return h, true
+		}
+		if line[i] != '"' {
+			return entryHead{}, false
+		}
+		i++
+		keyStart := i
+		for i < n && line[i] != '"' {
+			if line[i] == '\\' {
+				return entryHead{}, false
+			}
+			i++
+		}
+		if i >= n {
+			return entryHead{}, false
+		}
+		key := line[keyStart:i]
+		i++ // skip closing '"'
+
+		for i < n && (line[i] == ' ' || line[i] == '\t') {
+			i++
+		}
+		if i >= n || line[i] != ':' {
+			return entryHead{}, false
+		}
+		i++
+		for i < n && (line[i] == ' ' || line[i] == '\t') {
+			i++
+		}
+		if i >= n {
+			return entryHead{}, false
+		}
+
+		// We only handle plain string values on the fast path; arrays/objects
+		// (like "parts") or escaped strings fall back to the full decoder.
+		if line[i] != '"' {
+			return entryHead{}, false
+		}
+		i++
+		valStart := i
+		for i < n && line[i] != '"' {
+			if line[i] == '\\' {
+				return entryHead{}, false
+			}
+			i++
+		}
+		if i >= n {
+			return entryHead{}, false
+		}
+		val := line[valStart:i]
+		i++ // skip closing '"'
+
+		switch string(key) {
+		case "type":
+			h.Type = EntryType(val)
+			haveType = true
+		case "timestamp":
+			ts, err := time.Parse(time.RFC3339Nano, string(val))
+			if err != nil {
+				return entryHead{}, false
+			}
+			h.Timestamp = ts
+			haveTS = true
+		case "role":
+			h.Role = string(val)
+			haveRole = true
+		case "name":
+			h.Name = string(val)
+			haveName = true
+		}
+
+		for i < n && (line[i] == ' ' || line[i] == '\t') {
+			i++
+		}
+		if i >= n {
+			return entryHead{}, false
+		}
+		if line[i] == ',' {
+			i++
+			continue
+		}
+		if line[i] == '}' {
+			return h, true
+		}
+		return entryHead{}, false
+	}
+	return h, true
+}
+
+func scanEntryHeadSlow(line []byte) (h entryHead, ok bool) {
 	dec := jsontext.NewDecoder(bytes.NewReader(line))
 	if tok, err := dec.ReadToken(); err != nil || tok.Kind() != '{' {
 		return entryHead{}, false
@@ -429,6 +642,47 @@ func lastNonSpace(b []byte, prev byte) byte {
 	return prev
 }
 
+var partsTextPrefix = []byte(`"parts":[{"type":"text","data":{"text":"`)
+
+// extractTextPreviewFast extracts the first 100-byte text preview from a
+// standard Kit user message line prefix without unmarshaling the whole line or
+// buffering megabytes of trailing attachments. Returns ("", false) when the
+// line does not start with a plain text part or needs a full JSON parse (for
+// example when the text contains escapes before the 100-byte mark, or when a
+// non-text part comes first).
+func extractTextPreviewFast(line []byte) (string, bool) {
+	idx := bytes.Index(line, partsTextPrefix)
+	if idx < 0 {
+		return "", false
+	}
+	start := idx + len(partsTextPrefix)
+	rest := line[start:]
+	// Look for the closing quote or any escape within the first 101 bytes.
+	// If we see 101 unescaped non-quote bytes, the preview is guaranteed to
+	// be rest[:100] + "..." regardless of what follows in the line.
+	limit := min(len(rest), 101)
+	for i := range limit {
+		c := rest[i]
+		if c == '\\' || c < 0x20 || c >= 0x80 {
+			// Fall back on escapes, control bytes, or multi-byte UTF-8 (the
+			// fast path still avoids copying for pure ASCII, and UTF-8 /
+			// escapes are handled identically by json.Unmarshal).
+			return "", false
+		}
+		if c == '"' {
+			if i == 0 {
+				// Empty first text part; fall back so later parts can supply text.
+				return "", false
+			}
+			return string(rest[:i]), true
+		}
+	}
+	if len(rest) > 100 {
+		return string(rest[:100]) + "...", true
+	}
+	return "", false
+}
+
 // extractTextPreview extracts a short text preview from type-tagged parts JSON.
 func extractTextPreview(partsJSON json.RawMessage) string {
 	var parts []struct {
@@ -458,7 +712,11 @@ func extractTextPreview(partsJSON json.RawMessage) string {
 
 // DeleteSession removes a session file from disk.
 func DeleteSession(path string) error {
-	return os.Remove(path)
+	err := os.Remove(path)
+	if err == nil {
+		invalidateDirIndex(filepath.Dir(path))
+	}
+	return err
 }
 
 // FindSessionPathByID locates the JSONL session file whose header ID matches
