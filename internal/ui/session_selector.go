@@ -84,9 +84,10 @@ type SessionStore interface {
 type SessionSelectorComponent struct {
 	store SessionStore
 
-	allSessions []app.SessionSummary
-	cwdSessions []app.SessionSummary
-	filtered    []app.SessionSummary // matches popup.Items() 1:1
+	allSessions       []app.SessionSummary
+	allSessionsLoaded bool
+	cwdSessions       []app.SessionSummary
+	filtered          []app.SessionSummary // matches popup.Items() 1:1
 
 	scope  SessionScopeMode
 	filter SessionFilterMode
@@ -103,9 +104,11 @@ type SessionSelectorComponent struct {
 	confirmDelete int
 }
 
-// NewSessionSelector creates a session selector. It loads sessions for the
-// current working directory and all sessions across projects from store. If
-// cwd is empty, only "All" scope is available.
+// NewSessionSelector creates a session selector. When cwd is non-empty and has
+// recorded sessions, only that directory is scanned up front; all-projects
+// sessions are loaded lazily on the first scope toggle to "All". If cwd is
+// empty or has no sessions, all sessions are loaded immediately and "All"
+// scope is selected.
 func NewSessionSelector(store SessionStore, cwd string, width, height int) *SessionSelectorComponent {
 	ss := &SessionSelectorComponent{
 		store:         store,
@@ -127,13 +130,9 @@ func NewSessionSelector(store SessionStore, cwd string, width, height int) *Sess
 		ss.cwdSessions = sessions
 		ss.scope = SessionScopeCwd
 	}
-	all, err := store.ListAllSessions()
-	if err != nil {
-		log.Warn("session picker: listing all sessions failed", "err", err)
-	}
-	ss.allSessions = all
 
 	if cwd == "" || len(ss.cwdSessions) == 0 {
+		ss.ensureAllSessionsLoaded()
 		ss.scope = SessionScopeAll
 	}
 
@@ -144,6 +143,21 @@ func NewSessionSelector(store SessionStore, cwd string, width, height int) *Sess
 
 	ss.rebuild()
 	return ss
+}
+
+// ensureAllSessionsLoaded populates allSessions once on demand so opening the
+// picker in "Current Folder" scope never pays to scan every other project's
+// session directory.
+func (ss *SessionSelectorComponent) ensureAllSessionsLoaded() {
+	if ss.allSessionsLoaded {
+		return
+	}
+	ss.allSessionsLoaded = true
+	all, err := ss.store.ListAllSessions()
+	if err != nil {
+		log.Warn("session picker: listing all sessions failed", "err", err)
+	}
+	ss.allSessions = all
 }
 
 // Init implements tea.Model.
@@ -188,6 +202,7 @@ func (ss *SessionSelectorComponent) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch {
 		case key.Matches(msg, key.NewBinding(key.WithKeys("tab"))):
 			if ss.scope == SessionScopeCwd {
+				ss.ensureAllSessionsLoaded()
 				ss.scope = SessionScopeAll
 			} else {
 				ss.scope = SessionScopeCwd

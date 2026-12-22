@@ -22,16 +22,20 @@ type stubSessionStore struct {
 	listErr   error
 	deleteErr error
 
-	cwdArg  string
-	deleted []string
+	cwdArg       string
+	listCwdCalls int
+	listAllCalls int
+	deleted      []string
 }
 
 func (s *stubSessionStore) ListSessions(cwd string) ([]app.SessionSummary, error) {
+	s.listCwdCalls++
 	s.cwdArg = cwd
 	return s.cwdSessions, s.listErr
 }
 
 func (s *stubSessionStore) ListAllSessions() ([]app.SessionSummary, error) {
+	s.listAllCalls++
 	return s.allSessions, s.listErr
 }
 
@@ -85,6 +89,9 @@ func TestNewSessionSelectorLoadsFromStore(t *testing.T) {
 	}
 	if len(ss.filtered) != 1 {
 		t.Errorf("got %d visible sessions, want 1 (cwd scope)", len(ss.filtered))
+	}
+	if store.listAllCalls != 0 {
+		t.Errorf("ListAllSessions called %d times on open in cwd scope, want 0 (lazy load)", store.listAllCalls)
 	}
 }
 
@@ -153,10 +160,20 @@ func TestSessionSelectorScopeToggle(t *testing.T) {
 	if len(ss.filtered) != 2 {
 		t.Errorf("got %d sessions in all scope, want 2", len(ss.filtered))
 	}
+	if store.listAllCalls != 1 {
+		t.Errorf("ListAllSessions called %d times after first tab, want 1", store.listAllCalls)
+	}
 
 	ss.Update(tea.KeyPressMsg{Code: tea.KeyTab})
 	if ss.scope != SessionScopeCwd {
 		t.Errorf("scope = %v, want SessionScopeCwd after a second tab", ss.scope)
+	}
+
+	// Toggling back to All should reuse the already-loaded list without
+	// calling ListAllSessions a second time.
+	ss.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	if store.listAllCalls != 1 {
+		t.Errorf("ListAllSessions called %d times after third tab, want 1 (cached)", store.listAllCalls)
 	}
 }
 

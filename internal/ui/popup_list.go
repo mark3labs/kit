@@ -1,8 +1,10 @@
 package ui
 
 import (
+	"cmp"
 	"fmt"
 	"image/color"
+	"slices"
 	"strings"
 
 	"charm.land/lipgloss/v2"
@@ -668,14 +670,12 @@ func defaultFilter(query string, items []PopupItem) []PopupItem {
 	}
 
 	// Sort by score descending, then alphabetically by label.
-	for i := 0; i < len(matches)-1; i++ {
-		for j := i + 1; j < len(matches); j++ {
-			if matches[j].score > matches[i].score ||
-				(matches[j].score == matches[i].score && matches[j].item.Label < matches[i].item.Label) {
-				matches[i], matches[j] = matches[j], matches[i]
-			}
+	slices.SortFunc(matches, func(a, b scored) int {
+		if c := cmp.Compare(b.score, a.score); c != 0 {
+			return c
 		}
-	}
+		return cmp.Compare(a.item.Label, b.item.Label)
+	})
 
 	result := make([]PopupItem, len(matches))
 	for i, m := range matches {
