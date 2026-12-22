@@ -385,13 +385,21 @@ func scanOneSessionDir(dir string) dirScanResult {
 		if entry.IsDir() || len(name) <= 6 || name[len(name)-6:] != ".jsonl" {
 			continue
 		}
-		fi, err := entry.Info()
-		if err != nil {
+		path := filepath.Join(dir, name)
+		var fi os.FileInfo
+		if entry.Type()&os.ModeSymlink != 0 {
+			// Follow symlinks so the cache key reflects the target file's
+			// size and mtime rather than the link's own lstat metadata.
+			fi, err = os.Stat(path)
+		} else {
+			fi, err = entry.Info()
+		}
+		if err != nil || fi.IsDir() {
 			continue
 		}
 		files = append(files, sessionFileStat{
 			name:      name,
-			path:      filepath.Join(dir, name),
+			path:      path,
 			size:      fi.Size(),
 			modTimeNS: fi.ModTime().UnixNano(),
 		})

@@ -192,14 +192,16 @@ func listSessionsFromScanned(scanned []dirScanResult) []SessionInfo {
 		}
 
 		fresh := freshByDir[i]
-		dirty := len(fresh) > 0
+		dirty := false
 		nextIndex := make(map[string]indexedSession, len(d.files))
 
 		for _, f := range d.files {
 			var info *SessionInfo
+			fromCache := false
 			if c, ok := d.cached[f.name]; ok && c.size == f.size && c.modTimeNS == f.modTimeNS {
 				infoCopy := c.info
 				info = &infoCopy
+				fromCache = true
 			} else if fresh != nil {
 				info = fresh[f.name]
 			}
@@ -219,6 +221,9 @@ func listSessionsFromScanned(scanned []dirScanResult) []SessionInfo {
 				continue
 			}
 
+			if !fromCache {
+				dirty = true
+			}
 			nextIndex[f.name] = indexedSession{
 				size:      f.size,
 				modTimeNS: f.modTimeNS,

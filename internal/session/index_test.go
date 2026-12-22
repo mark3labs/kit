@@ -461,3 +461,118 @@ func TestListSessionsReturnsReadDirError(t *testing.T) {
 		t.Fatal("ListSessions on unreadable directory returned nil error, want error")
 	}
 }
+
+// TestSessionIndexTracksSymlinkTargetMetadata verifies that a symlinked .jsonl
+// session file is validated against its target's size and mtime rather than
+// the symlink's own lstat metadata.
+func TestSessionIndexTracksSymlinkTargetMetadata(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink test requires Unix")
+	}
+
+	t.Setenv("HOME", t.TempDir())
+	cwd := t.TempDir()
+	otherCwd := t.TempDir()
+
+	// Create the real session in another directory.
+	tm, err := CreateTreeSession(otherCwd)
+	if err != nil {
+		t.Fatalf("CreateTreeSession: %v", err)
+	}
+	if _, err := tm.AppendMessage(newTestMessage("initial message")); err != nil {
+		t.Fatalf("AppendMessage 1: %v", err)
+	}
+	targetPath := tm.GetFilePath()
+	if err := tm.Close(); err != nil {
+		t.Fatalf("Close 1: %v", err)
+	}
+
+	// Symlink it into cwd's session directory.
+	sessionDir := DefaultSessionDir(cwd)
+	if err := os.MkdirAll(sessionDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	linkPath := filepath.Join(sessionDir, filepath.Base(targetPath))
+	if err := os.Symlink(targetPath, linkPath); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	first, err := ListSessions(cwd)
+	if err != nil {
+		t.Fatalf("ListSessions 1: %v", err)
+	}
+	if len(first) != 1 || first[0].MessageCount != 1 {
+		t.Fatalf("first list = %+v, want 1 session with MessageCount=1", first)
+	}
+
+	// Append to the target file through the real path; the symlink's own lstat
+	// does not change, only the target's stat does.
+	reopened, err := OpenTreeSession(targetPath)
+	if err != nil {
+		t.Fatalf("OpenTreeSession: %v", err)
+	}
+	if _, err := reopened.AppendMessage(newTestMessage("second message")); err != nil {
+		t.Fatalf("AppendMessage 2: %v", err)
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatalf("Close 2: %v", err)
+	}
+
+	second, err := ListSessions(cwd)
+	if err != nil {
+		t.Fatalf("ListSessions 2: %v", err)
+	}
+	if len(second) != 1 || second[0].MessageCount != 2 {
+		t.Fatalf("second list = %+v, want 1 session with MessageCount=2 after target update", second)
+	}
+}
+
+// TestSessionIndexDoesNotRewriteForLockedEmptySession verifies that repeated
+// listings with an unchanged populated index and a locked empty session do not
+// rewrite the on-disk index file on every call.
+func TestSessionIndexDoesNotRewriteForLockedEmptySession(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	cwd := t.TempDir()
+
+	populated, err := CreateTreeSession(cwd)
+	if err != nil {
+		t.Fatalf("CreateTreeSession populated: %v", err)
+	}
+	if _, err := populated.AppendMessage(newTestMessage("hello")); err != nil {
+		t.Fatalf("AppendMessage: %v", err)
+	}
+	if err := populated.Close(); err != nil {
+		t.Fatalf("Close populated: %v", err)
+	}
+
+	// Populate the on-disk index first.
+	if _, err := ListSessions(cwd); err != nil {
+		t.Fatalf("ListSessions initial: %v", err)
+	}
+
+	// Set a distinct past mtime on the index file so any rewrite is detectable.
+	indexPath := filepath.Join(DefaultSessionDir(cwd), sessionIndexName)
+	past := time.Now().Add(-time.Hour).Truncate(time.Second)
+	if err := os.Chtimes(indexPath, past, past); err != nil {
+		t.Fatalf("Chtimes index: %v", err)
+	}
+
+	// Open a locked 0-message session in the same directory.
+	empty, err := CreateTreeSession(cwd)
+	if err != nil {
+		t.Fatalf("CreateTreeSession empty: %v", err)
+	}
+	defer func() { _ = empty.Close() }()
+
+	if _, err := ListSessions(cwd); err != nil {
+		t.Fatalf("ListSessions with locked empty: %v", err)
+	}
+
+	fi, err := os.Stat(indexPath)
+	if err != nil {
+		t.Fatalf("Stat index: %v", err)
+	}
+	if !fi.ModTime().Equal(past) {
+		t.Fatalf("index mtime changed from %v to %v despite no index entry changes", past, fi.ModTime())
+	}
+}
