@@ -104,7 +104,8 @@ func findWithFd(ctx context.Context, pattern, searchPath string, limit int) (fan
 		if pattern == strings.ToLower(pattern) {
 			fdArgs = append(fdArgs, "--ignore-case")
 		}
-		fdArgs = append(fdArgs, "--full-path")
+		// As in the find fallback, "src/*" lists files, not directories.
+		fdArgs = append(fdArgs, "--full-path", "--type", "f")
 		pattern = globQuote(strings.TrimSuffix(filepath.ToSlash(root), "/")) + "/" + pattern
 	}
 	fdArgs = append(fdArgs, pattern, ".") // search current or specified path
@@ -187,6 +188,11 @@ func globToFindRegex(glob string) string {
 	var b strings.Builder
 	for i := 0; i < len(glob); i++ {
 		rest := glob[i:]
+		// A "]" that is the first member of a class does not close it.
+		classMin := 2
+		if strings.HasPrefix(rest, "[!") || strings.HasPrefix(rest, "[^") {
+			classMin = 3
+		}
 		atStart := i == 0 || glob[i-1] == '/'
 		switch {
 		case atStart && strings.HasPrefix(rest, "**/"):
@@ -199,14 +205,17 @@ func globToFindRegex(glob string) string {
 			b.WriteString("[^/]*")
 		case rest[0] == '?':
 			b.WriteString("[^/]")
-		case rest[0] == '[' && len(rest) > 2 && strings.Contains(rest[2:], "]"):
-			end := 2 + strings.Index(rest[2:], "]")
+		case rest[0] == '[' && len(rest) > classMin && strings.Contains(rest[classMin:], "]"):
+			end := classMin + strings.Index(rest[classMin:], "]")
 			class := rest[1:end]
 			if class[0] == '!' {
 				class = "^" + class[1:]
 			}
 			b.WriteString("[" + class + "]")
 			i += end
+		case rest[0] == '\\' && len(rest) > 1:
+			b.WriteString(findRegexQuote(rest[1:2]))
+			i++
 		default:
 			b.WriteString(findRegexQuote(rest[:1]))
 		}

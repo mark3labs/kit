@@ -33,6 +33,10 @@ func TestFindPatternWithDirectory(t *testing.T) {
 		"src/a/page22.ts",
 		"src/a/page+.ts",
 		"src/ü/é.ts",
+		"src/n.ts",
+		"src/].ts",
+		"src/file1.ts",
+		"src/file*.ts",
 		"lib/src/y.spec.ts",
 		"mysrc/y.spec.ts",
 	} {
@@ -68,6 +72,11 @@ func TestFindPatternWithDirectory(t *testing.T) {
 		{"src/a/page[!0-9].ts", []string{"src/a/page+.ts"}},
 		{"src/a/page+.ts", []string{"src/a/page+.ts"}},
 		{"src/ü/*.ts", []string{"src/ü/é.ts"}},
+		{"src/a/*", []string{
+			"src/a/page+.ts", "src/a/page1.ts", "src/a/page22.ts", "src/a/x.spec.ts", "src/a/xspec.ts",
+		}},
+		{"src/[!]].ts", []string{"src/n.ts"}},
+		{`src/file\*.ts`, []string{"src/file*.ts"}},
 		{"src/b/*.spec.ts", nil},
 	}
 	backends := []struct {
