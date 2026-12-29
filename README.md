@@ -199,6 +199,46 @@ Supported ACP features:
 - **Streaming**: agent messages, thoughts, and tool calls (with kind, file locations, and diffs for edits)
 - **Auth errors**: missing provider credentials give the `auth_required` error with steps to fix them
 
+### ACP mid-turn steering (Kit extension)
+
+Check `initialize.agentCapabilities._meta["_kit/steer"].version == 1` before
+using this extension. Older agents do not advertise it; keep follow-up queues
+on the client.
+
+While `session/prompt` is outstanding, send a separate JSON-RPC request:
+
+```json
+{"jsonrpc":"2.0","id":42,"method":"_kit/steer","params":{"sessionId":"s1","prompt":[{"type":"text","text":"Keep the original audio; only change the video."}]}}
+```
+
+The `prompt` blocks use the same text and attachment conversion as
+`session/prompt`. Steering does not expand slash commands, start a new prompt,
+cancel work, or require MCP. It enters the native steering queue for the named
+session's current turn. At the next step boundary, it enters the model context
+as a user message, once, and stays in that session's history.
+
+The independent response is `{"accepted":true,"steeringId":"s1:1"}`. This
+acknowledges queue admission, **not model consumption**. The original
+`session/prompt` response includes:
+
+```json
+{"stopReason":"end_turn","_meta":{"_kit/steer":{"consumed":["s1:1"],"discarded":[]}}}
+```
+
+`consumed` means the native step preparation read the message into the model
+context, not that the provider completed or followed it. Messages left when the
+turn completes or is cancelled appear in `discarded` and are removed, never
+carried to another turn. If the prompt fails, the same metadata is in the
+JSON-RPC error's `data._meta`. No metadata is added when no steering was
+accepted. If the connection is lost before the terminal response, delivery is
+unknown; do not retry blindly. Requests are not deduplicated.
+
+Errors distinguish unknown sessions (`-32002`) from idle/cancelled or replaced
+turns (`-32003`). Empty or invalid params return `-32602`. A turn accepts at most
+16 steering messages (`-32005` on overflow). Clients can offer to queue rejected
+or discarded messages as an ordinary future prompt. They must not treat a
+steering rejection as permission to cancel or restart the active turn.
+
 To check an ACP build end to end, run `python3 scripts/acp_smoke_test.py` (set `MODEL=provider/model` to pick a model).
 
 ### Background jobs

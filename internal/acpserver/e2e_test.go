@@ -30,8 +30,9 @@ type scriptStep struct {
 }
 
 type scriptedModel struct {
-	name   string
-	script []scriptStep
+	name         string
+	script       []scriptStep
+	beforeStream func(context.Context, int, fantasy.Call)
 
 	mu    sync.Mutex
 	calls int
@@ -54,7 +55,7 @@ func (m *scriptedModel) StreamObject(context.Context, fantasy.ObjectCall) (fanta
 	return nil, errors.New("not implemented")
 }
 
-func (m *scriptedModel) Stream(_ context.Context, call fantasy.Call) (fantasy.StreamResponse, error) {
+func (m *scriptedModel) Stream(ctx context.Context, call fantasy.Call) (fantasy.StreamResponse, error) {
 	m.mu.Lock()
 	i := m.calls
 	m.calls++
@@ -71,6 +72,10 @@ func (m *scriptedModel) Stream(_ context.Context, call fantasy.Call) (fantasy.St
 		}
 	}
 	m.mu.Unlock()
+
+	if m.beforeStream != nil {
+		m.beforeStream(ctx, i, call)
+	}
 
 	var parts []fantasy.StreamPart
 	if i < len(m.script) {
