@@ -147,6 +147,7 @@ func (a *Agent) Initialize(_ context.Context, params acp.InitializeRequest) (acp
 	return acp.InitializeResponse{
 		ProtocolVersion: acp.ProtocolVersion(acp.ProtocolVersionNumber),
 		AgentCapabilities: acp.AgentCapabilities{
+			Meta:        acp.Meta{steerMethod: []byte(`{"version":1,"delivery":"prompt-response"}`)},
 			LoadSession: true,
 			McpCapabilities: acp.McpCapabilities{
 				Http: true,
@@ -315,7 +316,7 @@ func (a *Agent) ListSessions(_ context.Context, params acp.ListSessionsRequest) 
 // Prompt handles the main agent execution. It subscribes to Kit's event bus,
 // converts events to ACP session updates, and runs the prompt through Kit's
 // full turn lifecycle (hooks, LLM, tool calls, persistence).
-func (a *Agent) Prompt(ctx context.Context, params acp.PromptRequest) (acp.PromptResponse, error) {
+func (a *Agent) Prompt(ctx context.Context, params acp.PromptRequest) (resp acp.PromptResponse, retErr error) {
 	sessionID := string(params.SessionId)
 	sess, ok := a.registry.get(sessionID)
 	if !ok {
@@ -347,6 +348,19 @@ func (a *Agent) Prompt(ctx context.Context, params acp.PromptRequest) (acp.Promp
 	// cancels ctx when it receives session/cancel or $/cancel_request.
 	promptCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	sess.turnMu.Lock()
+	if sess.turn != nil {
+		sess.turnMu.Unlock()
+		return acp.PromptResponse{}, acp.NewRequestError(-32004, "Turn already active", nil)
+	}
+	sess.turn = &steerTurn{ctx: promptCtx}
+	sess.turnMu.Unlock()
+	defer func() {
+		sess.finishSteering(&resp)
+		if retErr != nil && len(resp.Meta) > 0 {
+			retErr = acp.NewInternalError(map[string]any{"message": retErr.Error(), "_meta": resp.Meta})
+		}
+	}()
 	sess.setCancel(cancel)
 	defer sess.clearCancel()
 	sess.setPromptContext(promptCtx)

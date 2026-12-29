@@ -23,6 +23,11 @@ type acpSession struct {
 	sessionID string // Kit-generated session ID (from JSONL header)
 	toolIDs   *toolIDMapper
 
+	// turnMu serializes turn admission, steering and final queue cleanup.
+	turnMu   sync.Mutex
+	turn     *steerTurn
+	steerSeq uint64
+
 	// mu guards the fields below.
 	mu sync.Mutex
 	// promptCtx is the context of the running prompt turn. Client requests
