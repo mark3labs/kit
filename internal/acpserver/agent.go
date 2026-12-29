@@ -348,13 +348,27 @@ func (a *Agent) Prompt(ctx context.Context, params acp.PromptRequest) (resp acp.
 	// cancels ctx when it receives session/cancel or $/cancel_request.
 	promptCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	sess.turnMu.Lock()
-	if sess.turn != nil {
+	for {
+		sess.turnMu.Lock()
+		if promptCtx.Err() != nil {
+			sess.turnMu.Unlock()
+			return acp.PromptResponse{StopReason: acp.StopReasonCancelled}, nil
+		}
+		if sess.turn == nil {
+			sess.turn = &steerTurn{ctx: promptCtx, done: make(chan struct{})}
+			sess.turnMu.Unlock()
+			break
+		}
+		// The ACP SDK cancels the previous prompt when its replacement
+		// arrives. Wait for queue cleanup before admitting that replacement.
+		done := sess.turn.done
 		sess.turnMu.Unlock()
-		return acp.PromptResponse{}, acp.NewRequestError(-32004, "Turn already active", nil)
+		select {
+		case <-done:
+		case <-promptCtx.Done():
+			return acp.PromptResponse{StopReason: acp.StopReasonCancelled}, nil
+		}
 	}
-	sess.turn = &steerTurn{ctx: promptCtx}
-	sess.turnMu.Unlock()
 	defer func() {
 		sess.finishSteering(&resp)
 		if retErr != nil && len(resp.Meta) > 0 {

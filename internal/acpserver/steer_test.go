@@ -103,8 +103,9 @@ func TestSteering(t *testing.T) {
 				if err := h.conn.Cancel(ctx, acp.CancelNotification{SessionId: sid}); err != nil {
 					t.Fatal(err)
 				}
+			} else {
+				close(release)
 			}
-			close(release)
 			var result outcome
 			select {
 			case result = <-done:
@@ -171,5 +172,84 @@ func TestSteering(t *testing.T) {
 				t.Fatalf("calls with correction: %d want %d", seen, wantSeen)
 			}
 		})
+	}
+}
+
+// Replacement prompts must wait until the cancelled turn drops pending steer.
+func TestSteeringReplacementPrompt(t *testing.T) {
+	h := newHarness(t, nil, acp.ClientCapabilities{})
+	sid := h.newSession(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	entered, cancelled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	h.model.beforeStream = func(ctx context.Context, i int, call fantasy.Call) {
+		if i == 0 {
+			close(entered)
+			<-ctx.Done()
+			close(cancelled)
+			select {
+			case <-release:
+			case <-time.After(10 * time.Second):
+			}
+		} else {
+			for _, msg := range call.Prompt {
+				for _, part := range msg.Content {
+					if p, ok := part.(fantasy.TextPart); ok && strings.Contains(p.Text, "discard-me") {
+						t.Error("steer leaked to replacement")
+					}
+				}
+			}
+		}
+	}
+	type outcome struct {
+		resp acp.PromptResponse
+		err  error
+	}
+	first, second := make(chan outcome, 1), make(chan outcome, 1)
+	prompt := func(text string, out chan outcome) {
+		r, e := h.conn.Prompt(ctx, acp.PromptRequest{SessionId: sid, Prompt: []acp.ContentBlock{acp.TextBlock(text)}})
+		out <- outcome{r, e}
+	}
+	go prompt("first", first)
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if _, err := h.conn.CallExtension(ctx, steerMethod, acp.PromptRequest{SessionId: sid, Prompt: []acp.ContentBlock{acp.TextBlock("discard-me")}}); err != nil {
+		t.Fatal(err)
+	}
+	go prompt("replacement", second)
+	select {
+	case <-cancelled:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	// A barrier request makes sure the replacement handler has a chance to wait.
+	if _, err := h.conn.CallExtension(ctx, steerMethod, acp.PromptRequest{SessionId: sid, Prompt: []acp.ContentBlock{acp.TextBlock("late")}}); err == nil {
+		t.Fatal("steer accepted after cancellation")
+	}
+	select {
+	case r := <-second:
+		t.Fatalf("replacement returned before cleanup: %+v", r)
+	default:
+	}
+	close(release)
+	for i, ch := range []chan outcome{first, second} {
+		select {
+		case r := <-ch:
+			if r.err != nil {
+				t.Fatal(r.err)
+			}
+			want := acp.StopReasonCancelled
+			if i == 1 {
+				want = acp.StopReasonEndTurn
+			}
+			if r.resp.StopReason != want {
+				t.Fatalf("prompt %d: %s", i, r.resp.StopReason)
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
 	}
 }

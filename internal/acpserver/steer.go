@@ -11,8 +11,9 @@ import (
 const steerMethod = "_kit/steer"
 
 type steerTurn struct {
-	ctx context.Context
-	ids []string
+	ctx  context.Context
+	done chan struct{}
+	ids  []string
 }
 
 type steerReceipt struct {
@@ -89,6 +90,7 @@ func (s *acpSession) finishSteering(resp *acp.PromptResponse) {
 	defer s.turnMu.Unlock()
 	ids := s.turn.ids
 	pending := s.kit.DrainSteer()
+	close(s.turn.done)
 	s.turn = nil
 	if len(ids) == 0 {
 		return
