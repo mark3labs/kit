@@ -152,8 +152,7 @@ func TestIssue89_ObjectSchemaMissingProperties(t *testing.T) {
 	}
 }
 
-// TestConvertExclusiveBoundsToBoolean tests the JSON Schema draft-07 to draft-04 conversion
-func TestConvertExclusiveBoundsToBoolean(t *testing.T) {
+func TestSanitizeMCPSchema(t *testing.T) {
 	tests := []struct {
 		name     string
 		input    string
@@ -164,8 +163,7 @@ func TestConvertExclusiveBoundsToBoolean(t *testing.T) {
 			input: `{"type": "number", "exclusiveMinimum": 0}`,
 			expected: map[string]any{
 				"type":             "number",
-				"minimum":          float64(0),
-				"exclusiveMinimum": true,
+				"exclusiveMinimum": float64(0),
 			},
 		},
 		{
@@ -173,8 +171,7 @@ func TestConvertExclusiveBoundsToBoolean(t *testing.T) {
 			input: `{"type": "number", "exclusiveMaximum": 100}`,
 			expected: map[string]any{
 				"type":             "number",
-				"maximum":          float64(100),
-				"exclusiveMaximum": true,
+				"exclusiveMaximum": float64(100),
 			},
 		},
 		{
@@ -182,10 +179,8 @@ func TestConvertExclusiveBoundsToBoolean(t *testing.T) {
 			input: `{"type": "integer", "exclusiveMinimum": 1, "exclusiveMaximum": 10}`,
 			expected: map[string]any{
 				"type":             "integer",
-				"minimum":          float64(1),
-				"exclusiveMinimum": true,
-				"maximum":          float64(10),
-				"exclusiveMaximum": true,
+				"exclusiveMinimum": float64(1),
+				"exclusiveMaximum": float64(10),
 			},
 		},
 		{
@@ -193,11 +188,18 @@ func TestConvertExclusiveBoundsToBoolean(t *testing.T) {
 			input: `{"type": "number", "minimum": 0, "exclusiveMinimum": true}`,
 			expected: map[string]any{
 				"type":             "number",
-				"minimum":          float64(0),
-				"exclusiveMinimum": true,
+				"exclusiveMinimum": float64(0),
 			},
 		},
 		{
+			name:     "legacy flags in nested schema",
+			input:    `{"type":"object","properties":{"limit":{"minimum":0,"exclusiveMinimum":false,"maximum":10,"exclusiveMaximum":true}}}`,
+			expected: map[string]any{"type": "object", "properties": map[string]any{"limit": map[string]any{"minimum": float64(0), "exclusiveMaximum": float64(10)}}},
+		}, {
+			name:     "Obsidian list_attachments limit",
+			input:    `{"type":"object","properties":{"limit":{"type":"integer","exclusiveMinimum":0,"maximum":9007199254740991}}}`,
+			expected: map[string]any{"type": "object", "properties": map[string]any{"limit": map[string]any{"type": "integer", "exclusiveMinimum": float64(0), "maximum": float64(9007199254740991)}}},
+		}, {
 			name:  "no exclusive bounds",
 			input: `{"type": "string", "minLength": 1}`,
 			expected: map[string]any{
@@ -213,8 +215,7 @@ func TestConvertExclusiveBoundsToBoolean(t *testing.T) {
 				"properties": map[string]any{
 					"age": map[string]any{
 						"type":             "integer",
-						"minimum":          float64(0),
-						"exclusiveMinimum": true,
+						"exclusiveMinimum": float64(0),
 					},
 				},
 			},
@@ -226,8 +227,7 @@ func TestConvertExclusiveBoundsToBoolean(t *testing.T) {
 				"type": "array",
 				"items": map[string]any{
 					"type":             "number",
-					"maximum":          float64(100),
-					"exclusiveMaximum": true,
+					"exclusiveMaximum": float64(100),
 				},
 			},
 		},
@@ -238,8 +238,7 @@ func TestConvertExclusiveBoundsToBoolean(t *testing.T) {
 				"allOf": []any{
 					map[string]any{
 						"type":             "number",
-						"minimum":          float64(0),
-						"exclusiveMinimum": true,
+						"exclusiveMinimum": float64(0),
 					},
 				},
 			},
@@ -251,10 +250,8 @@ func TestConvertExclusiveBoundsToBoolean(t *testing.T) {
 				"type": "object",
 				"additionalProperties": map[string]any{
 					"type":             "integer",
-					"minimum":          float64(0),
-					"exclusiveMinimum": true,
-					"maximum":          float64(255),
-					"exclusiveMaximum": true,
+					"exclusiveMinimum": float64(0),
+					"exclusiveMaximum": float64(255),
 				},
 			},
 		},
@@ -266,8 +263,7 @@ func TestConvertExclusiveBoundsToBoolean(t *testing.T) {
 				"properties": map[string]any{
 					"timeout": map[string]any{
 						"type":             "integer",
-						"minimum":          float64(0),
-						"exclusiveMinimum": true,
+						"exclusiveMinimum": float64(0),
 					},
 					"quality": map[string]any{
 						"type":    "number",
@@ -281,7 +277,7 @@ func TestConvertExclusiveBoundsToBoolean(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := convertExclusiveBoundsToBoolean([]byte(tt.input))
+			result := sanitizeMCPSchema([]byte(tt.input))
 
 			var got map[string]any
 			if err := json.Unmarshal(result, &got); err != nil {
@@ -289,7 +285,7 @@ func TestConvertExclusiveBoundsToBoolean(t *testing.T) {
 			}
 
 			if !deepEqual(got, tt.expected) {
-				t.Errorf("convertExclusiveBoundsToBoolean() =\n%v\nwant:\n%v", got, tt.expected)
+				t.Errorf("sanitizeMCPSchema() =\n%v\nwant:\n%v", got, tt.expected)
 			}
 		})
 	}
@@ -334,7 +330,7 @@ func TestNullRequiredFieldSanitization(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := convertExclusiveBoundsToBoolean([]byte(tt.input))
+			result := sanitizeMCPSchema([]byte(tt.input))
 
 			var got map[string]any
 			if err := json.Unmarshal(result, &got); err != nil {
@@ -393,10 +389,10 @@ func TestToolInfoRequiredNeverNull(t *testing.T) {
 	}
 }
 
-// TestConvertExclusiveBoundsToBoolean_InvalidJSON tests that invalid JSON is returned unchanged
-func TestConvertExclusiveBoundsToBoolean_InvalidJSON(t *testing.T) {
+// TestSanitizeMCPSchema_InvalidJSON tests that invalid JSON is returned unchanged
+func TestSanitizeMCPSchema_InvalidJSON(t *testing.T) {
 	invalidJSON := []byte(`{invalid json}`)
-	result := convertExclusiveBoundsToBoolean(invalidJSON)
+	result := sanitizeMCPSchema(invalidJSON)
 
 	if string(result) != string(invalidJSON) {
 		t.Errorf("Expected invalid JSON to be returned unchanged, got: %s", string(result))

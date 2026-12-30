@@ -539,8 +539,7 @@ func (m *MCPToolManager) loadServerTools(ctx context.Context, serverName string,
 			return -1, fmt.Errorf("conv mcp tool input schema fail(marshal): %w, tool name: %s", err, mcpTool.Name)
 		}
 
-		// Fix for JSON Schema draft-07 vs draft-04 compatibility
-		marshaledSchema = convertExclusiveBoundsToBoolean(marshaledSchema)
+		marshaledSchema = sanitizeMCPSchema(marshaledSchema)
 
 		// Parse into map[string]any
 		var schemaMap map[string]any
@@ -1336,10 +1335,8 @@ func (m *MCPToolManager) debugLogConnectionInfo(serverName string, serverConfig 
 	}
 }
 
-// convertExclusiveBoundsToBoolean converts JSON Schema draft-07 style exclusive bounds
-// (where exclusiveMinimum/exclusiveMaximum are numbers) to draft-04 style
-// (where they are booleans that modify minimum/maximum).
-func convertExclusiveBoundsToBoolean(schemaJSON []byte) []byte {
+// sanitizeMCPSchema normalizes MCP tool schemas for model APIs.
+func sanitizeMCPSchema(schemaJSON []byte) []byte {
 	var data map[string]any
 	if err := json.Unmarshal(schemaJSON, &data); err != nil {
 		return schemaJSON
@@ -1354,21 +1351,17 @@ func convertExclusiveBoundsToBoolean(schemaJSON []byte) []byte {
 	return result
 }
 
-// convertSchemaRecursive recursively processes a schema map to:
-//   - Convert numeric exclusiveMinimum/exclusiveMaximum to boolean format (draft-07 → draft-04)
-//   - Remove null "required" fields that cause OpenAI API validation errors
 func convertSchemaRecursive(schema map[string]any) {
-	if exMin, ok := schema["exclusiveMinimum"]; ok {
-		if num, isNum := exMin.(float64); isNum {
-			schema["minimum"] = num
-			schema["exclusiveMinimum"] = true
-		}
-	}
-
-	if exMax, ok := schema["exclusiveMaximum"]; ok {
-		if num, isNum := exMax.(float64); isNum {
-			schema["maximum"] = num
-			schema["exclusiveMaximum"] = true
+	// OpenAI expects numeric exclusive bounds. Only convert draft-04 flags.
+	for _, bound := range []struct{ inclusive, exclusive string }{
+		{"minimum", "exclusiveMinimum"}, {"maximum", "exclusiveMaximum"},
+	} {
+		if flag, ok := schema[bound.exclusive].(bool); ok {
+			delete(schema, bound.exclusive)
+			if value, numeric := schema[bound.inclusive].(float64); flag && numeric {
+				schema[bound.exclusive] = value
+				delete(schema, bound.inclusive)
+			}
 		}
 	}
 
