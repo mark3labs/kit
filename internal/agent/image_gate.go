@@ -65,10 +65,16 @@ func imageUnsupportedText(resp fantasy.ToolResponse, model string) string {
 		what, model)
 }
 
-// activeModel holds the model string of the active model. Tools read it while
-// they run, possibly in parallel with SetModel, so it is atomic.
+// activeModel holds the active model string and its resolved image-input
+// capability. Tools read it while they run, possibly in parallel with
+// SetModel, so it is updated atomically.
 type activeModel struct {
-	v atomic.Pointer[string]
+	v atomic.Pointer[activeModelSnapshot]
+}
+
+type activeModelSnapshot struct {
+	modelString string
+	imageInput  bool
 }
 
 func newActiveModel(cfg *models.ProviderConfig) *activeModel {
@@ -79,15 +85,24 @@ func newActiveModel(cfg *models.ProviderConfig) *activeModel {
 	return m
 }
 
-func (m *activeModel) set(modelString string) { m.v.Store(&modelString) }
+func (m *activeModel) set(modelString string) {
+	supported := true
+	if modelString != "" {
+		supported = modelImageInput(modelString)
+	}
+	m.v.Store(&activeModelSnapshot{
+		modelString: modelString,
+		imageInput:  supported,
+	})
+}
 
 // imageInput reports whether the active model accepts images, and its name.
 func (m *activeModel) imageInput() (bool, string) {
 	p := m.v.Load()
-	if p == nil || *p == "" {
+	if p == nil || p.modelString == "" {
 		return true, ""
 	}
-	return modelImageInput(*p), *p
+	return p.imageInput, p.modelString
 }
 
 // gateImageTools wraps every tool with an image gate that uses imageInput.

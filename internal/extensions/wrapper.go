@@ -37,7 +37,11 @@ func WrapToolsWithExtensions(tools []fantasy.AgentTool, runner *Runner) []fantas
 func ExtensionToolsAsLLMTools(defs []ToolDef, runner *Runner) []fantasy.AgentTool {
 	tools := make([]fantasy.AgentTool, 0, len(defs))
 	for _, def := range defs {
-		tools = append(tools, &extensionTool{def: def, runner: runner})
+		tools = append(tools, &extensionTool{
+			def:    def,
+			info:   buildExtensionToolInfo(def),
+			runner: runner,
+		})
 	}
 	return tools
 }
@@ -128,14 +132,22 @@ func (w *wrappedTool) Run(ctx context.Context, call fantasy.ToolCall) (fantasy.T
 
 type extensionTool struct {
 	def             ToolDef
+	info            fantasy.ToolInfo
 	runner          *Runner // optional; enables ToolContext.OnProgress
 	providerOptions fantasy.ProviderOptions
 }
 
 func (t *extensionTool) Info() fantasy.ToolInfo {
+	if t.info.Name == "" && t.def.Name != "" {
+		return buildExtensionToolInfo(t.def)
+	}
+	return t.info
+}
+
+func buildExtensionToolInfo(def ToolDef) fantasy.ToolInfo {
 	info := fantasy.ToolInfo{
-		Name:        t.def.Name,
-		Description: t.def.Description,
+		Name:        def.Name,
+		Description: def.Description,
 	}
 
 	// Parse the extension's JSON Schema and extract the properties map.
@@ -144,9 +156,9 @@ func (t *extensionTool) Info() fantasy.ToolInfo {
 	// JSON Schema object internally. If the extension provides a full
 	// schema with "type":"object" and "properties", we extract just the
 	// properties. Required fields are also extracted if present.
-	if t.def.Parameters != "" {
+	if def.Parameters != "" {
 		var schema map[string]any
-		if err := json.Unmarshal([]byte(t.def.Parameters), &schema); err == nil {
+		if err := json.Unmarshal([]byte(def.Parameters), &schema); err == nil {
 			if props, ok := schema["properties"].(map[string]any); ok {
 				info.Parameters = props
 			} else {

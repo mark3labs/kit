@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"charm.land/fantasy"
@@ -430,6 +431,16 @@ type Agent struct {
 	// concurrent SetExtraTools mutates it. Without this, mid-turn AddTools/
 	// RemoveTools would race on the extraTools slice header.
 	toolsMu sync.RWMutex
+
+	// modelToolsGen is bumped whenever any input to composeModelTools changes
+	// (extra tools, MCP servers, model/caching settings, or system-prompt
+	// refreshes triggered by skill/context mutations). cachedModelTools stores
+	// the last composed slice for cachedModelToolsGen so multi-step turns skip
+	// re-wrapping, snapshotting, and observing tools when nothing changed.
+	// Protected by promptMu (reads/writes) and toolsGen (atomic invalidation).
+	toolsGen            atomic.Uint64
+	cachedModelToolsGen uint64
+	cachedModelTools    []fantasy.AgentTool
 }
 
 // GenerateWithLoopResult contains the result and conversation history from an agent interaction.
@@ -700,6 +711,7 @@ func (a *Agent) ensureMCPTools() {
 	// Keep the readiness channel stable for concurrent discovery waiters.
 	a.mcpRebuild.Do(func() {
 		if a.toolManager != nil && len(a.toolManager.GetTools()) > 0 {
+			a.invalidateToolsCache()
 			a.promptMu.Lock()
 			a.rebuildFantasyAgent()
 			a.promptMu.Unlock()
@@ -708,11 +720,19 @@ func (a *Agent) ensureMCPTools() {
 	})
 }
 
+// invalidateToolsCache marks the cached composed model-tool slice stale so the
+// next composeModelTools / RequestSnapshot rebuilds it. Safe to call from any
+// goroutine without holding promptMu.
+func (a *Agent) invalidateToolsCache() {
+	a.toolsGen.Add(1)
+}
+
 // rebuildFantasyAgent reconstructs the fantasy agent with the current full
 // tool set (core + MCP + extension tools). Used after MCP tools arrive
-// asynchronously and by SetModel.
+// asynchronously and by SetModel. Caller must hold promptMu (or own the
+// unshared Agent during construction).
 func (a *Agent) rebuildFantasyAgent() {
-	allTools := a.composeModelTools()
+	allTools := a.composeModelToolsLocked()
 
 	providerResult := &models.ProviderResult{
 		Model:               a.model,
@@ -791,6 +811,20 @@ func (a *Agent) toolSetObservers() []core.ToolSetObserver {
 		}
 	}
 	return out
+}
+
+// composeModelToolsLocked returns the tools sent to the model, reusing the
+// cached slice when toolsGen has not advanced since the last composition.
+// Caller must hold promptMu (or own the unshared Agent during construction).
+func (a *Agent) composeModelToolsLocked() []fantasy.AgentTool {
+	gen := a.toolsGen.Load()
+	if a.cachedModelTools != nil && a.cachedModelToolsGen == gen {
+		return a.cachedModelTools
+	}
+	visible := a.composeModelTools()
+	a.cachedModelTools = visible
+	a.cachedModelToolsGen = gen
+	return visible
 }
 
 // composeModelTools returns the tools sent to the model. It hands the full
@@ -1385,6 +1419,7 @@ func (a *Agent) SetExtraTools(extraTools []fantasy.AgentTool) {
 	a.extraTools = append([]fantasy.AgentTool(nil), extraTools...)
 	a.toolsMu.Unlock()
 	warnHiddenTools(hidden)
+	a.invalidateToolsCache()
 
 	a.promptMu.Lock()
 	defer a.promptMu.Unlock()
@@ -1399,51 +1434,65 @@ func (a *Agent) AddMCPServer(ctx context.Context, name string, cfg config.MCPSer
 	// Ensure MCP tools from initial load are settled first.
 	a.ensureMCPTools()
 
+	a.promptMu.Lock()
 	if a.toolManager == nil {
-		a.toolManager = tools.NewMCPToolManager()
+		tm := tools.NewMCPToolManager()
 		if a.modelConfig != nil {
-			a.toolManager.SetUserAgent(a.modelConfig.UserAgent)
+			tm.SetUserAgent(a.modelConfig.UserAgent)
 		}
 		if a.authHandler != nil {
-			a.toolManager.SetAuthHandler(a.authHandler)
+			tm.SetAuthHandler(a.authHandler)
 		}
 		if a.tokenStoreFactory != nil {
-			a.toolManager.SetTokenStoreFactory(a.tokenStoreFactory)
+			tm.SetTokenStoreFactory(a.tokenStoreFactory)
 		}
-		a.toolManager.SetTaskConfig(a.mcpTaskConfig)
-		a.toolManager.SetOnToolsChanged(func() {
+		tm.SetTaskConfig(a.mcpTaskConfig)
+		tm.SetOnToolsChanged(func() {
+			a.invalidateToolsCache()
+			a.promptMu.Lock()
 			a.rebuildFantasyAgent()
+			a.promptMu.Unlock()
 		})
+		a.toolManager = tm
 	}
+	tm := a.toolManager
+	a.promptMu.Unlock()
 
-	count, err := a.toolManager.AddServer(ctx, name, cfg)
+	count, err := tm.AddServer(ctx, name, cfg)
 	if err != nil {
 		return 0, err
 	}
 
-	// AddServer's onToolsChanged callback triggers rebuildFantasyAgent,
-	// but only if it was wired. Ensure rebuild happens regardless.
+	// Ensure cache invalidation and rebuild happen even when toolManager was
+	// created during NewAgent without onToolsChanged wired.
+	a.invalidateToolsCache()
+	a.promptMu.Lock()
 	a.rebuildFantasyAgent()
+	a.promptMu.Unlock()
 	return count, nil
 }
 
 // RemoveMCPServer disconnects an MCP server and removes its tools from the agent.
 func (a *Agent) RemoveMCPServer(name string) error {
-	if a.toolManager == nil {
-		return fmt.Errorf("no MCP servers loaded")
-	}
-
 	// Ensure MCP tools from initial load are settled first.
 	a.ensureMCPTools()
 
-	err := a.toolManager.RemoveServer(name)
+	a.promptMu.Lock()
+	tm := a.toolManager
+	a.promptMu.Unlock()
+	if tm == nil {
+		return fmt.Errorf("no MCP servers loaded")
+	}
+
+	err := tm.RemoveServer(name)
 	if err != nil {
 		return err
 	}
 
-	// RemoveServer's onToolsChanged callback triggers rebuildFantasyAgent,
-	// but ensure rebuild happens regardless.
+	a.invalidateToolsCache()
+	a.promptMu.Lock()
 	a.rebuildFantasyAgent()
+	a.promptMu.Unlock()
 	return nil
 }
 
@@ -1569,6 +1618,7 @@ func (a *Agent) SetModel(ctx context.Context, config *models.ProviderConfig) err
 	}
 
 	// Rebuild the fantasy agent with the new model and current tool set.
+	a.invalidateToolsCache()
 	a.rebuildFantasyAgent()
 
 	return nil
@@ -1602,7 +1652,7 @@ func (a *Agent) ProviderError() error {
 func (a *Agent) RequestSnapshot() (string, []fantasy.AgentTool) {
 	a.promptMu.Lock()
 	defer a.promptMu.Unlock()
-	return a.systemPrompt, a.composeModelTools()
+	return a.systemPrompt, a.composeModelToolsLocked()
 }
 
 // GetSystemPrompt returns the managed system prompt. The agent sends this
@@ -1618,6 +1668,7 @@ func (a *Agent) GetSystemPrompt() string {
 // agent is idle; if invoked during an in-flight turn the new prompt takes
 // effect on the next LLM call.
 func (a *Agent) SetSystemPrompt(prompt string) {
+	a.invalidateToolsCache()
 	a.promptMu.Lock()
 	defer a.promptMu.Unlock()
 	a.systemPrompt = prompt
