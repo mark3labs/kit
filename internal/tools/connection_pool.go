@@ -224,8 +224,15 @@ func (p *MCPConnectionPool) GetConnectionWithHealthCheck(ctx context.Context, se
 			}
 			p.mu.Lock()
 			if cur, ok := p.connections[serverName]; ok && cur == conn {
-				_ = conn.client.Close()
-				delete(p.connections, serverName)
+				// Re-check health and idle time under p.mu: another caller may
+				// have just probed and refreshed conn before we took the lock.
+				conn.mu.RLock()
+				stale := !conn.isHealthy || time.Since(conn.lastUsed) >= p.config.MaxIdleTime
+				conn.mu.RUnlock()
+				if stale {
+					_ = conn.client.Close()
+					delete(p.connections, serverName)
+				}
 			}
 			p.mu.Unlock()
 		}

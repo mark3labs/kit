@@ -603,13 +603,21 @@ func (a *Agent) subscribeEvents(ctx context.Context, sess *acpSession, sessionID
 			log.Debug("acp: session update failed", "session", sessionID, "error", err)
 		}
 	}
+	sendAcceptedDelta := func(u acp.SessionUpdate) {
+		// Deltas already accepted by coalescer.push before cancellation must
+		// still be delivered on timer flush or final drain using a bounded,
+		// cancellation-independent context so accepted text is never dropped.
+		drainCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		defer cancel()
+		sendWithCtx(drainCtx, u)
+	}
 	sendUpdate := func(u acp.SessionUpdate) {
 		if ctx.Err() != nil {
 			return
 		}
 		sendWithCtx(ctx, u)
 	}
-	coalescer := newDeltaCoalescer(streamCoalesceInterval, sendUpdate)
+	coalescer := newDeltaCoalescer(streamCoalesceInterval, sendAcceptedDelta)
 
 	unsub := sess.kit.Subscribe(func(e kit.Event) {
 		// Don't send updates after the context is cancelled.
@@ -709,14 +717,9 @@ func (a *Agent) subscribeEvents(ctx context.Context, sess *acpSession, sessionID
 
 	return func() {
 		unsub()
-		// Drain any chunks accepted before cancellation using a bounded,
-		// cancellation-independent context so buffered text is not dropped
-		// when a turn cancels mid-stream.
-		coalescer.closeAndFlush(func(u acp.SessionUpdate) {
-			drainCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
-			defer cancel()
-			sendWithCtx(drainCtx, u)
-		})
+		// Drain any chunks accepted before cancellation. The coalescer's
+		// sender already uses a bounded, cancellation-independent context.
+		coalescer.closeAndFlush(nil)
 	}
 }
 
