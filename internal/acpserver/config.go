@@ -9,6 +9,7 @@ import (
 
 	acp "github.com/coder/acp-go-sdk"
 
+	"github.com/mark3labs/kit/internal/auth"
 	"github.com/mark3labs/kit/internal/models"
 	kit "github.com/mark3labs/kit/pkg/kit"
 )
@@ -67,12 +68,17 @@ func modelConfigOption(k *kit.Kit) acp.SessionConfigOption {
 	current := k.GetModelString()
 	registry := models.GetGlobalRegistry()
 
+	var store *auth.CredentialStore
+	if cm, err := auth.NewCredentialManager(); err == nil {
+		store, _ = cm.LoadCredentials()
+	}
+
 	var groups acp.SessionConfigSelectOptionsGrouped
 	seenCurrent := false
 	providers := registry.GetLLMProviders()
 	sort.Strings(providers)
 	for _, provider := range providers {
-		if registry.ValidateEnvironment(provider, "") != nil && !strings.HasPrefix(current, provider+"/") {
+		if registry.ValidateEnvironmentWithStore(provider, "", store) != nil && !strings.HasPrefix(current, provider+"/") {
 			continue
 		}
 		modelsMap, err := registry.GetModelsForProvider(provider)

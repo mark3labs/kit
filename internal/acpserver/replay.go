@@ -26,6 +26,20 @@ func (a *Agent) replayHistory(ctx context.Context, sess *acpSession, sessionID a
 	return nil
 }
 
+// registerHistoryToolIDs registers every historical tool call ID with ids so
+// new calls made after session/resume keep unique ACP toolCallIds. Unlike
+// historyUpdates, it skips text, base64 image encoding, and JSON argument
+// parsing.
+func registerHistoryToolIDs(msgs []kit.StructuredMessage, ids *toolIDMapper) {
+	for _, msg := range msgs {
+		for _, part := range msg.Parts {
+			if tc, ok := part.(kit.ToolCall); ok {
+				ids.start(tc.ID)
+			}
+		}
+	}
+}
+
 // historyUpdates converts stored messages into the session updates a client
 // would have seen live: user and agent message chunks, thought chunks, and a
 // tool_call / tool_call_update pair for each tool invocation. Tool call IDs

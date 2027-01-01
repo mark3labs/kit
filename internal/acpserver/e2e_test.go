@@ -121,18 +121,35 @@ type fakeClient struct {
 	// permission answers the permission request. Nil allows once.
 	permission func(acp.RequestPermissionRequest) acp.RequestPermissionOutcome
 
-	mu          sync.Mutex
-	updates     []acp.SessionUpdate
-	permissions []acp.RequestPermissionRequest
-	files       map[string]string
-	terminals   []acp.CreateTerminalRequest
-	released    []acp.TerminalId
+	mu            sync.Mutex
+	updates       []acp.SessionUpdate
+	permissions   []acp.RequestPermissionRequest
+	files         map[string]string
+	terminals     []acp.CreateTerminalRequest
+	released      []acp.TerminalId
+	readRangeHook func(acp.ReadTextFileRequest)
 }
 
 func (c *fakeClient) ReadTextFile(_ context.Context, p acp.ReadTextFileRequest) (acp.ReadTextFileResponse, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if s, ok := c.files[p.Path]; ok {
+	hook := c.readRangeHook
+	s, ok := c.files[p.Path]
+	c.mu.Unlock()
+	if hook != nil {
+		hook(p)
+	}
+	if ok {
+		if p.Line != nil || p.Limit != nil {
+			line := 1
+			if p.Line != nil {
+				line = int(*p.Line)
+			}
+			limit := 0
+			if p.Limit != nil {
+				limit = int(*p.Limit)
+			}
+			s = sliceLines(s, line, limit)
+		}
 		return acp.ReadTextFileResponse{Content: s}, nil
 	}
 	return acp.ReadTextFileResponse{}, resourceNotFound(p.Path)

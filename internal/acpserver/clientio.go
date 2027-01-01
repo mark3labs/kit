@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/charmbracelet/log"
@@ -52,6 +53,37 @@ func (f *clientFS) ReadTextFile(ctx context.Context, path string) (string, error
 		SessionId: f.sess.id(),
 		Path:      path,
 	})
+	if err != nil {
+		return "", fmt.Errorf("client read %s: %w", path, err)
+	}
+	return resp.Content, nil
+}
+
+// ReadTextFileRange requests a bounded line window via ACP fs/read_text_file
+// using its 1-based line and limit fields so large files are not transferred
+// whole across stdio.
+func (f *clientFS) ReadTextFileRange(ctx context.Context, path string, line, limit int) (string, error) {
+	if !f.read {
+		// Fall back to reading locally and slicing to the requested range.
+		text, err := f.local.ReadTextFile(ctx, path)
+		if err != nil {
+			return "", err
+		}
+		return sliceLines(text, line, limit), nil
+	}
+	req := acp.ReadTextFileRequest{
+		SessionId: f.sess.id(),
+		Path:      path,
+	}
+	if line > 0 {
+		l := int64(line)
+		req.Line = &l
+	}
+	if limit > 0 {
+		lim := int64(limit)
+		req.Limit = &lim
+	}
+	resp, err := f.agent.conn.ReadTextFile(ctx, req)
 	if err != nil {
 		return "", fmt.Errorf("client read %s: %w", path, err)
 	}
@@ -106,15 +138,20 @@ func (t *clientTerminal) RunCommand(ctx context.Context, req kit.CommandRequest)
 	}
 	termID := created.TerminalId
 
-	// Release the terminal in every case. The client keeps showing its
-	// output in the tool call after the release. A cancelled turn must not
-	// stop the release, so it uses its own context.
+	// Release the terminal asynchronously so it does not add a synchronous
+	// RPC round-trip after every shell command, while still waiting for any
+	// in-flight releases before the turn's Prompt response returns (or session
+	// close). A cancelled turn must not stop the release, so it uses its own
+	// context.
 	defer func() {
-		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		if _, err := conn.ReleaseTerminal(rctx, acp.ReleaseTerminalRequest{SessionId: sid, TerminalId: termID}); err != nil {
-			log.Debug("acp: release terminal failed", "terminal", termID, "error", err)
-		}
+		releaseCtx := context.WithoutCancel(ctx)
+		t.sess.pendingReleases.Go(func() {
+			rctx, cancel := context.WithTimeout(releaseCtx, 5*time.Second)
+			defer cancel()
+			if _, err := conn.ReleaseTerminal(rctx, acp.ReleaseTerminalRequest{SessionId: sid, TerminalId: termID}); err != nil {
+				log.Debug("acp: release terminal failed", "terminal", termID, "error", err)
+			}
+		})
 	}()
 
 	// Show the terminal in the tool call. Subagent tool calls are not known
@@ -183,4 +220,20 @@ func (localFS) ReadTextFile(_ context.Context, path string) (string, error) {
 
 func (localFS) WriteTextFile(_ context.Context, path, content string) error {
 	return os.WriteFile(path, []byte(content), 0o644)
+}
+
+func sliceLines(text string, line, limit int) string {
+	lines := strings.Split(text, "\n")
+	start := 0
+	if line > 1 {
+		start = line - 1
+	}
+	if start >= len(lines) {
+		return ""
+	}
+	lines = lines[start:]
+	if limit > 0 && len(lines) > limit {
+		lines = lines[:limit]
+	}
+	return strings.Join(lines, "\n")
 }

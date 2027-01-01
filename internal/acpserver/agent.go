@@ -215,8 +215,9 @@ func (a *Agent) ResumeSession(ctx context.Context, params acp.ResumeSessionReque
 		return acp.ResumeSessionResponse{}, err
 	}
 	// The spec forbids a replay here, but the client may still show the old
-	// tool calls, so register their IDs to keep new ones unique.
-	_ = historyUpdates(sess.kit.GetStructuredMessages(), sess.cwd, sess.toolIDs)
+	// tool calls, so register their IDs to keep new ones unique without
+	// allocating or encoding full history updates.
+	registerHistoryToolIDs(sess.kit.GetStructuredMessages(), sess.toolIDs)
 	a.announceCommands(ctx, sess)
 	return acp.ResumeSessionResponse{ConfigOptions: configOptions(sess)}, nil
 }
@@ -382,7 +383,9 @@ func (a *Agent) Prompt(ctx context.Context, params acp.PromptRequest) (resp acp.
 
 	// Subscribe to Kit events and stream them as ACP session updates. The
 	// subscription ends before this method returns, so no update can follow
-	// the session/prompt response.
+	// the session/prompt response. Wait for any asynchronous terminal releases
+	// triggered during the turn before returning.
+	defer sess.pendingReleases.Wait()
 	unsub := a.subscribeEvents(promptCtx, sess, params.SessionId)
 	defer unsub()
 
@@ -479,10 +482,119 @@ func (a *Agent) SetSessionConfigOption(ctx context.Context, params acp.SetSessio
 // Event streaming: Kit events → ACP SessionUpdate notifications
 // ---------------------------------------------------------------------------
 
+// streamCoalesceInterval bounds how long consecutive text or thought deltas
+// are buffered before being sent as a single ACP session/update notification.
+const streamCoalesceInterval = 20 * time.Millisecond
+
+// deltaCoalescer batches rapid consecutive agent text or thought chunks into
+// fewer JSON-RPC session/update frames while preserving strict ordering with
+// all non-delta events (tool calls, step resumes, turn end).
+type deltaCoalescer struct {
+	mu       sync.Mutex
+	kind     deltaKind
+	buf      strings.Builder
+	timer    *time.Timer
+	closed   bool
+	send     func(acp.SessionUpdate)
+	interval time.Duration
+}
+
+type deltaKind uint8
+
+const (
+	deltaNone deltaKind = iota
+	deltaText
+	deltaThought
+)
+
+func newDeltaCoalescer(interval time.Duration, send func(acp.SessionUpdate)) *deltaCoalescer {
+	return &deltaCoalescer{interval: interval, send: send}
+}
+
+func (c *deltaCoalescer) push(kind deltaKind, chunk string) {
+	if chunk == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return
+	}
+	if c.kind != deltaNone && c.kind != kind {
+		if u := c.takeLocked(); u != nil {
+			c.send(*u)
+		}
+	}
+	c.kind = kind
+	c.buf.WriteString(chunk)
+	if c.timer == nil {
+		c.timer = time.AfterFunc(c.interval, c.flush)
+	}
+}
+
+func (c *deltaCoalescer) flush() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return
+	}
+	if u := c.takeLocked(); u != nil {
+		c.send(*u)
+	}
+}
+
+func (c *deltaCoalescer) closeAndFlush() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.closed = true
+	if u := c.takeLocked(); u != nil {
+		c.send(*u)
+	}
+}
+
+func (c *deltaCoalescer) takeLocked() *acp.SessionUpdate {
+	if c.timer != nil {
+		c.timer.Stop()
+		c.timer = nil
+	}
+	if c.kind == deltaNone || c.buf.Len() == 0 {
+		c.kind = deltaNone
+		c.buf.Reset()
+		return nil
+	}
+	text := c.buf.String()
+	kind := c.kind
+	c.buf.Reset()
+	c.kind = deltaNone
+	var u acp.SessionUpdate
+	if kind == deltaThought {
+		u = acp.UpdateAgentThoughtText(text)
+	} else {
+		u = acp.UpdateAgentMessageText(text)
+	}
+	return &u
+}
+
 // subscribeEvents subscribes to Kit's event bus and forwards events as ACP
-// session update notifications to the client.
+// session update notifications to the client. Consecutive text and thought
+// chunks are coalesced briefly so high-throughput streams do not emit one
+// JSON-RPC frame per token. The returned unsubscribe function flushes any
+// buffered delta before returning so no update can follow session/prompt.
 func (a *Agent) subscribeEvents(ctx context.Context, sess *acpSession, sessionID acp.SessionId) func() {
-	return sess.kit.Subscribe(func(e kit.Event) {
+	sendUpdate := func(u acp.SessionUpdate) {
+		if ctx.Err() != nil {
+			return
+		}
+		if err := a.conn.SessionUpdate(ctx, acp.SessionNotification{
+			SessionId: sessionID,
+			Update:    u,
+		}); err != nil {
+			log.Debug("acp: session update failed", "session", sessionID, "error", err)
+		}
+	}
+	coalescer := newDeltaCoalescer(streamCoalesceInterval, sendUpdate)
+
+	unsub := sess.kit.Subscribe(func(e kit.Event) {
 		// Don't send updates after the context is cancelled.
 		if ctx.Err() != nil {
 			return
@@ -491,14 +603,19 @@ func (a *Agent) subscribeEvents(ctx context.Context, sess *acpSession, sessionID
 		var update *acp.SessionUpdate
 		switch ev := e.(type) {
 		case kit.MessageUpdateEvent:
-			u := acp.UpdateAgentMessageText(ev.Chunk)
-			update = &u
+			coalescer.push(deltaText, ev.Chunk)
+			return
 
 		case kit.ReasoningDeltaEvent:
-			u := acp.UpdateAgentThoughtText(ev.Delta)
-			update = &u
+			coalescer.push(deltaThought, ev.Delta)
+			return
+
+		case kit.ReasoningCompleteEvent, kit.TextEndEvent, kit.ResponseEvent:
+			coalescer.flush()
+			return
 
 		case kit.StepResumeEvent:
+			coalescer.flush()
 			// ACP cannot remove text that was already sent. Mark the point
 			// where the failed step's partial output ends, so the user knows
 			// that the text before it is replaced by the restarted step.
@@ -508,6 +625,7 @@ func (a *Agent) subscribeEvents(ctx context.Context, sess *acpSession, sessionID
 			update = &u
 
 		case kit.ToolCallEvent:
+			coalescer.flush()
 			tcID := sess.toolIDs.start(ev.ToolCallID)
 			if ev.ToolName == planToolName {
 				// The plan tool shows itself as a plan update.
@@ -535,6 +653,7 @@ func (a *Agent) subscribeEvents(ctx context.Context, sess *acpSession, sessionID
 		// approved it.
 
 		case kit.ToolResultEvent:
+			coalescer.flush()
 			if ev.ToolName == planToolName {
 				return
 			}
@@ -567,14 +686,14 @@ func (a *Agent) subscribeEvents(ctx context.Context, sess *acpSession, sessionID
 		}
 
 		if update != nil {
-			if err := a.conn.SessionUpdate(ctx, acp.SessionNotification{
-				SessionId: sessionID,
-				Update:    *update,
-			}); err != nil {
-				log.Debug("acp: session update failed", "session", sessionID, "error", err)
-			}
+			sendUpdate(*update)
 		}
 	})
+
+	return func() {
+		unsub()
+		coalescer.closeAndFlush()
+	}
 }
 
 // stopReason maps Kit's provider finish reason to an ACP stop reason.
