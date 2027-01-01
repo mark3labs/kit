@@ -32,6 +32,52 @@ type ProviderCredentials struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+// HasStoredCredentials reports whether the credential store holds a usable
+// credential (OAuth token or API key) for the given provider ID. It inspects
+// the already-loaded store in memory with zero filesystem I/O.
+func (s *CredentialStore) HasStoredCredentials(providerID string) bool {
+	if s == nil {
+		return false
+	}
+	providerID = providerKeyAlias(providerID)
+	switch providerID {
+	case "anthropic":
+		if c := s.Anthropic; c != nil {
+			switch c.Type {
+			case "oauth":
+				if c.AccessToken != "" {
+					return true
+				}
+			case "api_key":
+				if c.APIKey != "" {
+					return true
+				}
+			}
+		}
+	case "openai":
+		if c := s.OpenAI; c != nil {
+			switch c.Type {
+			case "oauth":
+				if c.AccessToken != "" {
+					return true
+				}
+			case "api_key":
+				if c.APIKey != "" {
+					return true
+				}
+			}
+		}
+	case "copilot":
+		if c := s.Copilot; c != nil && c.Type == "oauth" && c.GitHubToken != "" {
+			return true
+		}
+	}
+	if creds, ok := s.Providers[providerID]; ok && creds != nil && creds.Type == "api_key" && creds.APIKey != "" {
+		return true
+	}
+	return false
+}
+
 // isEmpty reports whether the store holds no credentials at all, so the
 // backing file can be removed instead of rewritten.
 func (s *CredentialStore) isEmpty() bool {
@@ -221,6 +267,13 @@ func getCredentialsPath() (string, error) {
 	}
 
 	return filepath.Join(homeDir, ".config", ".kit", "credentials.json"), nil
+}
+
+// CredentialsPath returns the filesystem path of the credentials file managed
+// by cm. Callers can stat this path to detect on-disk updates without reading
+// and unmarshaling the file on every request.
+func (cm *CredentialManager) CredentialsPath() string {
+	return cm.credentialsPath
 }
 
 // LoadCredentials loads credentials from the JSON file. If the file doesn't exist,

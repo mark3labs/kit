@@ -1894,10 +1894,20 @@ func createCodexHTTPClient(skipVerify bool, configs ...StreamingHTTPConfig) *htt
 	}
 }
 
-// codexTransport is a custom RoundTripper that adds ChatGPT/Codex specific headers
+// codexTransport is a custom RoundTripper that adds ChatGPT/Codex specific headers.
+// It caches the loaded OAuth credentials keyed by credentials.json's path,
+// mtime, and size so repeated requests avoid reading and parsing the file
+// unless credentials.json changed on disk or the token is within the refresh
+// window.
 type codexTransport struct {
 	userAgent string
 	base      http.RoundTripper
+
+	mu          sync.Mutex
+	cachedPath  string
+	cachedMtime time.Time
+	cachedSize  int64
+	cachedCreds *auth.OpenAICredentials
 }
 
 // isCodexDestination restricts OAuth credentials to the ChatGPT Codex backend.
@@ -1912,21 +1922,49 @@ func isCodexDestination(destination string) bool {
 		(p == "/backend-api/codex" || strings.HasPrefix(p, "/backend-api/codex/"))
 }
 
+func (t *codexTransport) loadCredentials() (*auth.OpenAICredentials, error) {
+	cm, err := auth.NewCredentialManager()
+	if err != nil {
+		return nil, fmt.Errorf("initialize Codex credential manager: %w", err)
+	}
+	cm = cm.WithUserAgent(t.userAgent)
+	credPath := cm.CredentialsPath()
+	info, statErr := os.Stat(credPath)
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if statErr == nil && t.cachedCreds != nil &&
+		t.cachedPath == credPath &&
+		t.cachedMtime.Equal(info.ModTime()) &&
+		t.cachedSize == info.Size() &&
+		!t.cachedCreds.NeedsRefresh() {
+		return t.cachedCreds, nil
+	}
+
+	creds, err := cm.GetValidOpenAICredentials()
+	if err != nil {
+		t.cachedCreds = nil
+		return nil, fmt.Errorf("load valid Codex credentials: %w", err)
+	}
+	if refreshedInfo, err := os.Stat(credPath); err == nil {
+		t.cachedPath = credPath
+		t.cachedMtime = refreshedInfo.ModTime()
+		t.cachedSize = refreshedInfo.Size()
+		t.cachedCreds = creds
+	} else {
+		t.cachedCreds = nil
+	}
+	return creds, nil
+}
+
 func (t *codexTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	// Check every request, including redirects, before loading or sending credentials.
 	if !isCodexDestination(req.URL.String()) {
 		return nil, fmt.Errorf("untrusted Codex OAuth destination")
 	}
-	cm, err := auth.NewCredentialManager()
-	if err == nil {
-		cm = cm.WithUserAgent(t.userAgent)
-	}
+	creds, err := t.loadCredentials()
 	if err != nil {
-		return nil, fmt.Errorf("initialize Codex credential manager: %w", err)
-	}
-	creds, err := cm.GetValidOpenAICredentials()
-	if err != nil {
-		return nil, fmt.Errorf("load valid Codex credentials: %w", err)
+		return nil, err
 	}
 	if creds.Type != "oauth" {
 		return nil, fmt.Errorf("codex OAuth credentials not available")
@@ -2593,6 +2631,51 @@ type oauthTransport struct {
 	userAgent   string
 	accessToken string
 	base        http.RoundTripper
+
+	mu          sync.Mutex
+	cachedPath  string
+	cachedMtime time.Time
+	cachedSize  int64
+	cachedCreds *auth.AnthropicCredentials
+}
+
+func (t *oauthTransport) resolveToken() string {
+	cm, err := auth.NewCredentialManager()
+	if err != nil {
+		return t.accessToken
+	}
+	cm = cm.WithUserAgent(t.userAgent)
+	credPath := cm.CredentialsPath()
+	info, statErr := os.Stat(credPath)
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if statErr == nil && t.cachedCreds != nil &&
+		t.cachedPath == credPath &&
+		t.cachedMtime.Equal(info.ModTime()) &&
+		t.cachedSize == info.Size() &&
+		!t.cachedCreds.NeedsRefresh() {
+		if t.cachedCreds.Type == "api_key" && t.cachedCreds.APIKey != "" {
+			return t.cachedCreds.APIKey
+		}
+		if t.cachedCreds.AccessToken != "" {
+			return t.cachedCreds.AccessToken
+		}
+	}
+
+	fresh, err := cm.GetValidAccessToken()
+	if err != nil || fresh == "" {
+		return t.accessToken
+	}
+	if creds, err := cm.GetAnthropicCredentials(); err == nil && creds != nil {
+		if refreshedInfo, err := os.Stat(credPath); err == nil {
+			t.cachedPath = credPath
+			t.cachedMtime = refreshedInfo.ModTime()
+			t.cachedSize = refreshedInfo.Size()
+			t.cachedCreds = creds
+		}
+	}
+	return fresh
 }
 
 func (t *oauthTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -2601,13 +2684,7 @@ func (t *oauthTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	// This keeps long-lived sessions (e.g. ACP) working across token
 	// renewals. Falls back to the originally-provided token if the
 	// credential manager is unavailable.
-	token := t.accessToken
-	if cm, err := auth.NewCredentialManager(); err == nil {
-		cm = cm.WithUserAgent(t.userAgent)
-		if fresh, err := cm.GetValidAccessToken(); err == nil && fresh != "" {
-			token = fresh
-		}
-	}
+	token := t.resolveToken()
 
 	newReq := req.Clone(req.Context())
 	newReq.Header.Del("x-api-key")
@@ -2630,38 +2707,69 @@ func (t *oauthTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 func (t *oauthTransport) injectClaudeCodePrompt(body []byte) ([]byte, error) {
-	var data map[string]any
+	// Decode top-level fields as json.RawMessage so messages, tool definitions,
+	// and base64 image payloads are kept verbatim instead of decoded into
+	// generic maps and re-marshaled on every step.
+	var data map[string]json.RawMessage
 	if err := json.Unmarshal(body, &data); err != nil {
 		return body, nil
 	}
 
 	systemRaw, hasSystem := data["system"]
-	if !hasSystem {
-		data["system"] = ClaudeCodePrompt
+	if !hasSystem || len(bytes.TrimSpace(systemRaw)) == 0 || bytes.Equal(bytes.TrimSpace(systemRaw), []byte("null")) {
+		encoded, err := json.Marshal(ClaudeCodePrompt)
+		if err != nil {
+			return body, err
+		}
+		data["system"] = encoded
 		return json.Marshal(data)
 	}
 
-	switch system := systemRaw.(type) {
-	case string:
+	trimmed := bytes.TrimSpace(systemRaw)
+	switch trimmed[0] {
+	case '"':
+		var system string
+		if err := json.Unmarshal(trimmed, &system); err != nil {
+			return body, nil
+		}
 		if system == ClaudeCodePrompt {
 			return body, nil
 		}
-		data["system"] = []any{
-			map[string]any{"type": "text", "text": ClaudeCodePrompt},
-			map[string]any{"type": "text", "text": system},
+		encoded, err := json.Marshal([]map[string]string{
+			{"type": "text", "text": ClaudeCodePrompt},
+			{"type": "text", "text": system},
+		})
+		if err != nil {
+			return body, err
 		}
-	case []any:
-		if len(system) > 0 {
-			if first, ok := system[0].(map[string]any); ok {
-				if text, ok := first["text"].(string); ok && text == ClaudeCodePrompt {
-					return body, nil
-				}
+		data["system"] = encoded
+	case '[':
+		var blocks []json.RawMessage
+		if err := json.Unmarshal(trimmed, &blocks); err != nil {
+			return body, nil
+		}
+		if len(blocks) > 0 {
+			var first struct {
+				Text string `json:"text"`
+			}
+			if err := json.Unmarshal(blocks[0], &first); err == nil && first.Text == ClaudeCodePrompt {
+				return body, nil
 			}
 		}
-		newSystem := []any{
-			map[string]any{"type": "text", "text": ClaudeCodePrompt},
+		prefix, err := json.Marshal(map[string]string{"type": "text", "text": ClaudeCodePrompt})
+		if err != nil {
+			return body, err
 		}
-		data["system"] = append(newSystem, system...)
+		updated := make([]json.RawMessage, 0, len(blocks)+1)
+		updated = append(updated, prefix)
+		updated = append(updated, blocks...)
+		encoded, err := json.Marshal(updated)
+		if err != nil {
+			return body, err
+		}
+		data["system"] = encoded
+	default:
+		return body, nil
 	}
 
 	return json.Marshal(data)
