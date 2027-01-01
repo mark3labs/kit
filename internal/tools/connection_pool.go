@@ -156,23 +156,39 @@ func (p *MCPConnectionPool) GetConnection(ctx context.Context, serverName string
 	return conn, nil
 }
 
-// GetConnectionWithHealthCheck retrieves a connection with an additional proactive health check.
-// Unlike GetConnection, this method performs a health check on existing connections before
-// returning them, ensuring the connection is truly healthy. This is useful for critical
-// operations where connection reliability is paramount. Creates a new connection if the
-// existing one fails the health check or doesn't exist.
+// GetConnectionWithHealthCheck retrieves a healthy connection for the server,
+// avoiding an extra RPC round-trip on the hot path. Connections within
+// MaxIdleTime that have not been marked unhealthy are reused immediately; a
+// stale or errored connection is proactively probed (outside p.mu so parallel
+// tool calls across servers are never serialized) before deciding whether to
+// reuse or replace it.
 // Thread-safe for concurrent calls.
 func (p *MCPConnectionPool) GetConnectionWithHealthCheck(ctx context.Context, serverName string, serverConfig config.MCPServerConfig) (*MCPConnection, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.mu.RLock()
+	conn, exists := p.connections[serverName]
+	p.mu.RUnlock()
 
-	if conn, exists := p.connections[serverName]; exists {
+	if exists {
 		conn.mu.RLock()
-		isHealthy := conn.isHealthy && time.Since(conn.lastUsed) < p.config.MaxIdleTime
+		healthy := conn.isHealthy
+		idle := time.Since(conn.lastUsed)
 		conn.mu.RUnlock()
 
-		if isHealthy {
-			// Perform proactive health check before reusing connection
+		// Fast path: recently used healthy connection — reuse directly without
+		// an extra tools/list round-trip or taking the pool write lock.
+		if healthy && idle < p.config.HealthCheckInterval {
+			conn.mu.Lock()
+			conn.lastUsed = time.Now()
+			conn.mu.Unlock()
+			if p.debugLogger != nil && p.debugLogger.IsDebugEnabled() {
+				p.debugLogger.LogDebug(fmt.Sprintf("[POOL] Reusing healthy connection for %s", serverName))
+			}
+			return conn, nil
+		}
+
+		// Connection is healthy but has been idle past HealthCheckInterval:
+		// probe it outside p.mu so other servers are not blocked.
+		if healthy && idle < p.config.MaxIdleTime {
 			if p.performHealthCheck(ctx, conn) {
 				conn.mu.Lock()
 				conn.lastUsed = time.Now()
@@ -181,32 +197,53 @@ func (p *MCPConnectionPool) GetConnectionWithHealthCheck(ctx context.Context, se
 					p.debugLogger.LogDebug(fmt.Sprintf("[POOL] Reusing healthy connection for %s", serverName))
 				}
 				return conn, nil
-			} else {
-				if p.debugLogger != nil && p.debugLogger.IsDebugEnabled() {
-					p.debugLogger.LogDebug(fmt.Sprintf("[POOL] Connection %s failed health check, removing", serverName))
-				}
-				_ = conn.client.Close()
-				delete(p.connections, serverName)
 			}
-		} else {
 			if p.debugLogger != nil && p.debugLogger.IsDebugEnabled() {
-				p.debugLogger.LogDebug(fmt.Sprintf("[POOL] Connection %s unhealthy, removing", serverName))
+				p.debugLogger.LogDebug(fmt.Sprintf("[POOL] Connection %s failed health check, removing", serverName))
 			}
+		} else if p.debugLogger != nil && p.debugLogger.IsDebugEnabled() {
+			p.debugLogger.LogDebug(fmt.Sprintf("[POOL] Connection %s unhealthy, removing", serverName))
+		}
+
+		// Remove the stale/failed connection under write lock only if it is
+		// still the same instance.
+		p.mu.Lock()
+		if cur, ok := p.connections[serverName]; ok && cur == conn {
 			_ = conn.client.Close()
 			delete(p.connections, serverName)
 		}
+		p.mu.Unlock()
+	}
+
+	// Slow path: create a new connection under write lock, re-checking in case
+	// a concurrent caller already replaced it.
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if existing, ok := p.connections[serverName]; ok {
+		existing.mu.RLock()
+		isHealthy := existing.isHealthy && time.Since(existing.lastUsed) < p.config.MaxIdleTime
+		existing.mu.RUnlock()
+		if isHealthy {
+			existing.mu.Lock()
+			existing.lastUsed = time.Now()
+			existing.mu.Unlock()
+			return existing, nil
+		}
+		_ = existing.client.Close()
+		delete(p.connections, serverName)
 	}
 
 	if p.debugLogger != nil && p.debugLogger.IsDebugEnabled() {
 		p.debugLogger.LogDebug(fmt.Sprintf("[POOL] Creating new connection for %s", serverName))
 	}
-	conn, err := p.createConnection(ctx, serverName, serverConfig)
+	newConn, err := p.createConnection(ctx, serverName, serverConfig)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create connection for %s: %w", serverName, err)
 	}
 
-	p.connections[serverName] = conn
-	return conn, nil
+	p.connections[serverName] = newConn
+	return newConn, nil
 }
 
 // performHealthCheck performs a quick health check on the connection
