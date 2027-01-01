@@ -31,7 +31,9 @@ type FileSystem interface {
 type RangeFileSystem interface {
 	FileSystem
 	// ReadTextFileRange reads up to limit lines starting at the 1-based line
-	// number (0 means start of file; limit <= 0 means no limit).
+	// number (0 means start of file; limit <= 0 means no limit). Implementations
+	// return raw line text where each returned line retains its trailing '\n'
+	// terminator (the last line in a file without a trailing newline omits it).
 	ReadTextFileRange(ctx context.Context, path string, line, limit int) (string, error)
 }
 

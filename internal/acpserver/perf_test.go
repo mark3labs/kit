@@ -23,6 +23,13 @@ func TestDeltaCoalescer_BatchesAndPreservesOrder(t *testing.T) {
 		updates = append(updates, u)
 		mu.Unlock()
 	})
+	// Use a manual scheduler so batching assertions never depend on goroutine
+	// scheduling or live timer races.
+	var fire func()
+	c.schedule = func(_ time.Duration, fn func()) func() {
+		fire = fn
+		return func() { fire = nil }
+	}
 
 	// Rapid consecutive text chunks coalesce into one update.
 	c.push(deltaText, "Hello")
@@ -31,7 +38,11 @@ func TestDeltaCoalescer_BatchesAndPreservesOrder(t *testing.T) {
 	// Switching to thought flushes pending text immediately before buffering thought.
 	c.push(deltaThought, "think ")
 	c.push(deltaThought, "hard")
-	c.closeAndFlush()
+	if fire == nil {
+		t.Fatal("expected flush callback to be scheduled for buffered thought")
+	}
+	fire()
+	c.closeAndFlush(nil)
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -57,10 +68,11 @@ func TestDeltaCoalescer_TimerFlushes(t *testing.T) {
 			done <- u.AgentMessageChunk.Content.Text.Text
 		}
 	})
-	defer c.closeAndFlush()
+	defer c.closeAndFlush(nil)
 
-	c.push(deltaText, "a")
-	c.push(deltaText, "b")
+	// Push once so the assertion checks live timer delivery without depending
+	// on scheduling between multiple pushes.
+	c.push(deltaText, "ab")
 
 	select {
 	case got := <-done:
@@ -69,6 +81,32 @@ func TestDeltaCoalescer_TimerFlushes(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for coalesced delta flush")
+	}
+}
+
+func TestDeltaCoalescer_CloseAndFlushUsesFinalSend(t *testing.T) {
+	t.Parallel()
+
+	var regular, final []string
+	c := newDeltaCoalescer(time.Hour, func(u acp.SessionUpdate) {
+		if u.AgentMessageChunk != nil && u.AgentMessageChunk.Content.Text != nil {
+			regular = append(regular, u.AgentMessageChunk.Content.Text.Text)
+		}
+	})
+	c.schedule = func(_ time.Duration, _ func()) func() { return func() {} }
+
+	c.push(deltaText, "buffered tail")
+	c.closeAndFlush(func(u acp.SessionUpdate) {
+		if u.AgentMessageChunk != nil && u.AgentMessageChunk.Content.Text != nil {
+			final = append(final, u.AgentMessageChunk.Content.Text.Text)
+		}
+	})
+
+	if len(regular) != 0 {
+		t.Fatalf("regular send called %v, want none", regular)
+	}
+	if len(final) != 1 || final[0] != "buffered tail" {
+		t.Fatalf("final send = %v, want [buffered tail]", final)
 	}
 }
 
@@ -140,5 +178,47 @@ func TestClientFS_ReadTextFileRangePassesLineAndLimit(t *testing.T) {
 	}
 	if !strings.Contains(res, "Use offset=5") {
 		t.Fatalf("expected continuation hint in tool result: %q", res)
+	}
+}
+
+func TestSliceLines_PreservesBlankLookaheadAndTrailingNewlines(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name  string
+		text  string
+		line  int
+		limit int
+		want  string
+	}{
+		{
+			name:  "blank lookahead line",
+			text:  "a\n\nb\n",
+			line:  1,
+			limit: 2,
+			want:  "a\n\n",
+		},
+		{
+			name:  "file ending in one newline",
+			text:  "a\nb\n",
+			line:  1,
+			limit: 3,
+			want:  "a\nb\n",
+		},
+		{
+			name:  "file ending in two newlines",
+			text:  "a\nb\n\n",
+			line:  1,
+			limit: 3,
+			want:  "a\nb\n\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := sliceLines(tc.text, tc.line, tc.limit); got != tc.want {
+				t.Fatalf("sliceLines(%q, %d, %d) = %q, want %q", tc.text, tc.line, tc.limit, got, tc.want)
+			}
+		})
 	}
 }

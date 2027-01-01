@@ -360,17 +360,21 @@ func readFromFileSystem(ctx context.Context, fs FileSystem, absPath string, args
 
 // formatReadRangeText numbers lines for a pre-sliced window starting at the
 // 1-based startLine. The caller requested maxLines+1 lines; if more than
-// maxLines arrived, hasMore is true and a continuation hint is appended.
+// maxLines lines are present, hasMore is true and a continuation hint is
+// appended.
+//
+// Line splitting preserves trailing empty lines accurately: each line in text
+// that is terminated by '\n' produces one line (so "a\n" is 1 line ["a"],
+// "a\n\n" is 2 lines ["a", ""], and "a\n\nb\n" sliced to 2 lines is "a\n\n" ->
+// 2 lines ["a", ""]). An empty string is 0 lines.
 func formatReadRangeText(text string, startLine, maxLines int) fantasy.ToolResponse {
-	if text == "" && startLine > 1 {
-		return fantasy.NewTextResponse(fmt.Sprintf("offset %d exceeds file length", startLine))
+	if text == "" {
+		if startLine > 1 {
+			return fantasy.NewTextResponse(fmt.Sprintf("offset %d exceeds file length", startLine))
+		}
+		return fantasy.NewTextResponse("1: \n")
 	}
-	lines := strings.Split(text, "\n")
-	// Strip a single trailing empty element produced by a trailing newline when
-	// the slice has more than maxLines elements or ended with '\n'.
-	if len(lines) > 1 && lines[len(lines)-1] == "" {
-		lines = lines[:len(lines)-1]
-	}
+	lines := splitRangeLines(text)
 	hasMore := false
 	if len(lines) > maxLines {
 		hasMore = true
@@ -389,6 +393,15 @@ func formatReadRangeText(text string, startLine, maxLines int) fantasy.ToolRespo
 			startLine, startLine+shown-1, startLine+shown)
 	}
 	return fantasy.NewTextResponse(tr.Content)
+}
+
+// splitRangeLines splits a line-terminated window into individual lines.
+// Unlike strings.Split, it strips only the single trailing '\n' terminator of
+// the last line (if present) so an explicit blank line followed by '\n'
+// (e.g. "a\n\n") is preserved as ["a", ""] rather than collapsed to ["a"].
+func splitRangeLines(text string) []string {
+	text = strings.TrimSuffix(text, "\n")
+	return strings.Split(text, "\n")
 }
 
 // formatReadText numbers the lines of a text file and applies the offset

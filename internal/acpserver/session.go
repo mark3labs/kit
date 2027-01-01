@@ -268,12 +268,18 @@ func (r *sessionRegistry) create(ctx context.Context, opts sessionOptions) (*acp
 			cfg  kit.MCPServerConfig
 		}
 		var servers []parsedServer
+		seen := make(map[string]bool, len(opts.mcpServers))
 		for _, srv := range opts.mcpServers {
 			name, cfg, err := mcpServerConfig(srv)
 			if err != nil {
 				log.Warn("acp: skipping MCP server", "error", err)
 				continue
 			}
+			if seen[name] {
+				log.Warn("acp: skipping duplicate MCP server", "server", name)
+				continue
+			}
+			seen[name] = true
 			servers = append(servers, parsedServer{name: name, cfg: cfg})
 		}
 		var wg sync.WaitGroup

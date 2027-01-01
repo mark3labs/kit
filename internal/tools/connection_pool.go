@@ -174,9 +174,10 @@ func (p *MCPConnectionPool) GetConnectionWithHealthCheck(ctx context.Context, se
 		idle := time.Since(conn.lastUsed)
 		conn.mu.RUnlock()
 
-		// Fast path: recently used healthy connection — reuse directly without
-		// an extra tools/list round-trip or taking the pool write lock.
-		if healthy && idle < p.config.HealthCheckInterval {
+		// Fast path: recently used healthy connection within both
+		// HealthCheckInterval and MaxIdleTime — reuse directly without an extra
+		// tools/list round-trip or taking the pool write lock.
+		if healthy && idle < p.config.HealthCheckInterval && idle < p.config.MaxIdleTime {
 			conn.mu.Lock()
 			conn.lastUsed = time.Now()
 			conn.mu.Unlock()
@@ -190,29 +191,44 @@ func (p *MCPConnectionPool) GetConnectionWithHealthCheck(ctx context.Context, se
 		// probe it outside p.mu so other servers are not blocked.
 		if healthy && idle < p.config.MaxIdleTime {
 			if p.performHealthCheck(ctx, conn) {
-				conn.mu.Lock()
-				conn.lastUsed = time.Now()
-				conn.mu.Unlock()
-				if p.debugLogger != nil && p.debugLogger.IsDebugEnabled() {
-					p.debugLogger.LogDebug(fmt.Sprintf("[POOL] Reusing healthy connection for %s", serverName))
+				// Re-verify under p.mu that another caller has not closed and
+				// replaced conn while our probe was in flight.
+				p.mu.RLock()
+				stillCurrent := p.connections[serverName] == conn
+				if stillCurrent {
+					conn.mu.Lock()
+					conn.lastUsed = time.Now()
+					conn.mu.Unlock()
+					p.mu.RUnlock()
+					if p.debugLogger != nil && p.debugLogger.IsDebugEnabled() {
+						p.debugLogger.LogDebug(fmt.Sprintf("[POOL] Reusing healthy connection for %s", serverName))
+					}
+					return conn, nil
 				}
-				return conn, nil
+				p.mu.RUnlock()
+				// Fall through to the slow path to pick up the replacement.
+			} else {
+				if p.debugLogger != nil && p.debugLogger.IsDebugEnabled() {
+					p.debugLogger.LogDebug(fmt.Sprintf("[POOL] Connection %s failed health check, removing", serverName))
+				}
+				p.mu.Lock()
+				if cur, ok := p.connections[serverName]; ok && cur == conn {
+					_ = conn.client.Close()
+					delete(p.connections, serverName)
+				}
+				p.mu.Unlock()
 			}
+		} else {
 			if p.debugLogger != nil && p.debugLogger.IsDebugEnabled() {
-				p.debugLogger.LogDebug(fmt.Sprintf("[POOL] Connection %s failed health check, removing", serverName))
+				p.debugLogger.LogDebug(fmt.Sprintf("[POOL] Connection %s unhealthy, removing", serverName))
 			}
-		} else if p.debugLogger != nil && p.debugLogger.IsDebugEnabled() {
-			p.debugLogger.LogDebug(fmt.Sprintf("[POOL] Connection %s unhealthy, removing", serverName))
+			p.mu.Lock()
+			if cur, ok := p.connections[serverName]; ok && cur == conn {
+				_ = conn.client.Close()
+				delete(p.connections, serverName)
+			}
+			p.mu.Unlock()
 		}
-
-		// Remove the stale/failed connection under write lock only if it is
-		// still the same instance.
-		p.mu.Lock()
-		if cur, ok := p.connections[serverName]; ok && cur == conn {
-			_ = conn.client.Close()
-			delete(p.connections, serverName)
-		}
-		p.mu.Unlock()
 	}
 
 	// Slow path: create a new connection under write lock, re-checking in case

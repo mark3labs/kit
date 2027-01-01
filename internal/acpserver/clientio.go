@@ -222,18 +222,27 @@ func (localFS) WriteTextFile(_ context.Context, path, content string) error {
 	return os.WriteFile(path, []byte(content), 0o644)
 }
 
+// sliceLines extracts up to limit lines starting at the 1-based line number,
+// preserving each line's trailing '\n' terminator so callers can distinguish an
+// explicit empty line ("\n") from a final newline terminator.
 func sliceLines(text string, line, limit int) string {
-	lines := strings.Split(text, "\n")
+	if text == "" {
+		return ""
+	}
+	rawLines := strings.SplitAfter(text, "\n")
+	if rawLines[len(rawLines)-1] == "" {
+		rawLines = rawLines[:len(rawLines)-1]
+	}
 	start := 0
 	if line > 1 {
 		start = line - 1
 	}
-	if start >= len(lines) {
+	if start >= len(rawLines) {
 		return ""
 	}
-	lines = lines[start:]
-	if limit > 0 && len(lines) > limit {
-		lines = lines[:limit]
+	rawLines = rawLines[start:]
+	if limit > 0 && len(rawLines) > limit {
+		rawLines = rawLines[:limit]
 	}
-	return strings.Join(lines, "\n")
+	return strings.Join(rawLines, "")
 }

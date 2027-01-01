@@ -1946,10 +1946,13 @@ func (t *codexTransport) loadCredentials() (*auth.OpenAICredentials, error) {
 		t.cachedCreds = nil
 		return nil, fmt.Errorf("load valid Codex credentials: %w", err)
 	}
-	if refreshedInfo, err := os.Stat(credPath); err == nil {
+	// Record the pre-read fingerprint so a concurrent replacement of
+	// credentials.json during the load leaves a fingerprint mismatch and
+	// forces the next request to reload the newer file.
+	if statErr == nil {
 		t.cachedPath = credPath
-		t.cachedMtime = refreshedInfo.ModTime()
-		t.cachedSize = refreshedInfo.Size()
+		t.cachedMtime = info.ModTime()
+		t.cachedSize = info.Size()
 		t.cachedCreds = creds
 	} else {
 		t.cachedCreds = nil
@@ -2668,10 +2671,13 @@ func (t *oauthTransport) resolveToken() string {
 		return t.accessToken
 	}
 	if creds, err := cm.GetAnthropicCredentials(); err == nil && creds != nil {
-		if refreshedInfo, err := os.Stat(credPath); err == nil {
+		// Record the pre-read fingerprint so a concurrent replacement of
+		// credentials.json during the load leaves a mismatch and reloads on
+		// the next request.
+		if statErr == nil {
 			t.cachedPath = credPath
-			t.cachedMtime = refreshedInfo.ModTime()
-			t.cachedSize = refreshedInfo.Size()
+			t.cachedMtime = info.ModTime()
+			t.cachedSize = info.Size()
 			t.cachedCreds = creds
 		}
 	}

@@ -493,10 +493,13 @@ type deltaCoalescer struct {
 	mu       sync.Mutex
 	kind     deltaKind
 	buf      strings.Builder
-	timer    *time.Timer
 	closed   bool
 	send     func(acp.SessionUpdate)
 	interval time.Duration
+	// schedule starts a delayed flush callback; defaults to time.AfterFunc.
+	// Tests may override it to control timer firing deterministically.
+	schedule func(time.Duration, func()) func()
+	stop     func()
 }
 
 type deltaKind uint8
@@ -508,7 +511,14 @@ const (
 )
 
 func newDeltaCoalescer(interval time.Duration, send func(acp.SessionUpdate)) *deltaCoalescer {
-	return &deltaCoalescer{interval: interval, send: send}
+	return &deltaCoalescer{
+		interval: interval,
+		send:     send,
+		schedule: func(d time.Duration, fn func()) func() {
+			t := time.AfterFunc(d, fn)
+			return func() { t.Stop() }
+		},
+	}
 }
 
 func (c *deltaCoalescer) push(kind deltaKind, chunk string) {
@@ -527,8 +537,8 @@ func (c *deltaCoalescer) push(kind deltaKind, chunk string) {
 	}
 	c.kind = kind
 	c.buf.WriteString(chunk)
-	if c.timer == nil {
-		c.timer = time.AfterFunc(c.interval, c.flush)
+	if c.stop == nil {
+		c.stop = c.schedule(c.interval, c.flush)
 	}
 }
 
@@ -543,19 +553,23 @@ func (c *deltaCoalescer) flush() {
 	}
 }
 
-func (c *deltaCoalescer) closeAndFlush() {
+func (c *deltaCoalescer) closeAndFlush(finalSend func(acp.SessionUpdate)) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.closed = true
 	if u := c.takeLocked(); u != nil {
-		c.send(*u)
+		if finalSend != nil {
+			finalSend(*u)
+		} else {
+			c.send(*u)
+		}
 	}
 }
 
 func (c *deltaCoalescer) takeLocked() *acp.SessionUpdate {
-	if c.timer != nil {
-		c.timer.Stop()
-		c.timer = nil
+	if c.stop != nil {
+		c.stop()
+		c.stop = nil
 	}
 	if c.kind == deltaNone || c.buf.Len() == 0 {
 		c.kind = deltaNone
@@ -581,16 +595,19 @@ func (c *deltaCoalescer) takeLocked() *acp.SessionUpdate {
 // JSON-RPC frame per token. The returned unsubscribe function flushes any
 // buffered delta before returning so no update can follow session/prompt.
 func (a *Agent) subscribeEvents(ctx context.Context, sess *acpSession, sessionID acp.SessionId) func() {
-	sendUpdate := func(u acp.SessionUpdate) {
-		if ctx.Err() != nil {
-			return
-		}
-		if err := a.conn.SessionUpdate(ctx, acp.SessionNotification{
+	sendWithCtx := func(sendCtx context.Context, u acp.SessionUpdate) {
+		if err := a.conn.SessionUpdate(sendCtx, acp.SessionNotification{
 			SessionId: sessionID,
 			Update:    u,
 		}); err != nil {
 			log.Debug("acp: session update failed", "session", sessionID, "error", err)
 		}
+	}
+	sendUpdate := func(u acp.SessionUpdate) {
+		if ctx.Err() != nil {
+			return
+		}
+		sendWithCtx(ctx, u)
 	}
 	coalescer := newDeltaCoalescer(streamCoalesceInterval, sendUpdate)
 
@@ -692,7 +709,14 @@ func (a *Agent) subscribeEvents(ctx context.Context, sess *acpSession, sessionID
 
 	return func() {
 		unsub()
-		coalescer.closeAndFlush()
+		// Drain any chunks accepted before cancellation using a bounded,
+		// cancellation-independent context so buffered text is not dropped
+		// when a turn cancels mid-stream.
+		coalescer.closeAndFlush(func(u acp.SessionUpdate) {
+			drainCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+			defer cancel()
+			sendWithCtx(drainCtx, u)
+		})
 	}
 }
 
