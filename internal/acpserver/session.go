@@ -44,6 +44,9 @@ type acpSession struct {
 	// terminals maps a tool call to the client terminal it runs in, so the
 	// final tool call update keeps showing the terminal.
 	terminals map[acp.ToolCallId]acp.TerminalId
+	// pendingReleases tracks asynchronous ReleaseTerminal RPCs so Prompt can
+	// drain them cleanly before returning its final response.
+	pendingReleases sync.WaitGroup
 }
 
 // id returns the ACP session ID.
@@ -255,21 +258,42 @@ func (r *sessionRegistry) create(ctx context.Context, opts sessionOptions) (*acp
 		kitInstance.Extensions().EmitSessionStart()
 	}
 
-	// Connect the MCP servers the client supplied. The spec says agents
-	// SHOULD connect to all of them; a server that fails is logged and
-	// skipped so one bad entry does not block the whole session.
-	for _, srv := range opts.mcpServers {
-		name, cfg, err := mcpServerConfig(srv)
-		if err != nil {
-			log.Warn("acp: skipping MCP server", "error", err)
-			continue
+	// Connect the MCP servers the client supplied concurrently. The spec says
+	// agents SHOULD connect to all of them; a server that fails is logged and
+	// skipped so one bad entry does not block the whole session. Running them
+	// in parallel cuts session startup latency from O(sum) to O(max).
+	if len(opts.mcpServers) > 0 {
+		type parsedServer struct {
+			name string
+			cfg  kit.MCPServerConfig
 		}
-		n, err := kitInstance.AddMCPServer(ctx, name, cfg)
-		if err != nil {
-			log.Warn("acp: MCP server connection failed", "server", name, "error", err)
-			continue
+		var servers []parsedServer
+		seen := make(map[string]bool, len(opts.mcpServers))
+		for _, srv := range opts.mcpServers {
+			name, cfg, err := mcpServerConfig(srv)
+			if err != nil {
+				log.Warn("acp: skipping MCP server", "error", err)
+				continue
+			}
+			if seen[name] {
+				log.Warn("acp: skipping duplicate MCP server", "server", name)
+				continue
+			}
+			seen[name] = true
+			servers = append(servers, parsedServer{name: name, cfg: cfg})
 		}
-		log.Debug("acp: MCP server connected", "server", name, "tools", n)
+		var wg sync.WaitGroup
+		for _, s := range servers {
+			wg.Go(func() {
+				n, err := kitInstance.AddMCPServer(ctx, s.name, s.cfg)
+				if err != nil {
+					log.Warn("acp: MCP server connection failed", "server", s.name, "error", err)
+					return
+				}
+				log.Debug("acp: MCP server connected", "server", s.name, "tools", n)
+			})
+		}
+		wg.Wait()
 	}
 
 	sess.kit = kitInstance

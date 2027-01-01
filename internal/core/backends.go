@@ -23,6 +23,20 @@ type FileSystem interface {
 	WriteTextFile(ctx context.Context, path, content string) error
 }
 
+// RangeFileSystem is an optional extension of FileSystem for backends that
+// support reading a bounded line window directly (for example an ACP editor
+// client whose fs/read_text_file accepts 1-based line and limit). When a
+// FileSystem implements RangeFileSystem, the read tool requests only the
+// needed slice instead of transferring the entire file.
+type RangeFileSystem interface {
+	FileSystem
+	// ReadTextFileRange reads up to limit lines starting at the 1-based line
+	// number (0 means start of file; limit <= 0 means no limit). Implementations
+	// return raw line text where each returned line retains its trailing '\n'
+	// terminator (the last line in a file without a trailing newline omits it).
+	ReadTextFileRange(ctx context.Context, path string, line, limit int) (string, error)
+}
+
 // CommandRequest describes one command the shell tool wants to run.
 type CommandRequest struct {
 	// ToolCallID is the ID of the shell tool call that runs the command.

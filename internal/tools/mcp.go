@@ -135,6 +135,7 @@ type MCPToolManager struct {
 	connectionPool    *MCPConnectionPool
 	tools             []MCPTool
 	toolMap           map[string]*toolMapping // maps prefixed tool names to their server and original name
+	pendingServers    map[string]struct{}     // server names currently mid-AddServer, guarded by mu
 	skills            map[string]*remoteSkill
 	prompts           []MCPPrompt       // prompts discovered from all servers
 	resources         []MCPResource     // resources discovered from all servers
@@ -173,9 +174,10 @@ type toolMapping struct {
 // The manager must be configured with LoadTools before use.
 func NewMCPToolManager() *MCPToolManager {
 	return &MCPToolManager{
-		tools:         make([]MCPTool, 0),
-		toolMap:       make(map[string]*toolMapping),
-		subscriptions: make(map[string]string),
+		tools:          make([]MCPTool, 0),
+		toolMap:        make(map[string]*toolMapping),
+		pendingServers: make(map[string]struct{}),
+		subscriptions:  make(map[string]string),
 	}
 }
 
@@ -247,11 +249,23 @@ func (m *MCPToolManager) SetTaskConfig(cfg MCPTaskConfig) {
 func (m *MCPToolManager) AddServer(ctx context.Context, name string, cfg config.MCPServerConfig) (int, error) {
 	m.mu.Lock()
 	// Pool membership includes connected servers with no tools or unhealthy clients.
-	if m.hasServerLocked(name) {
+	// Also reject names already being added concurrently so a duplicate AddServer
+	// cannot race into loadServerTools and close the shared connection on failure.
+	if m.pendingServers == nil {
+		m.pendingServers = make(map[string]struct{})
+	}
+	if _, pending := m.pendingServers[name]; pending || m.hasServerLocked(name) {
 		m.mu.Unlock()
 		return 0, fmt.Errorf("MCP server %q is already loaded", name)
 	}
+	m.pendingServers[name] = struct{}{}
 	m.mu.Unlock()
+
+	defer func() {
+		m.mu.Lock()
+		delete(m.pendingServers, name)
+		m.mu.Unlock()
+	}()
 
 	// Lazily create the connection pool if LoadTools was never called.
 	m.ensureConnectionPool()
@@ -379,6 +393,8 @@ func (m *MCPToolManager) hasServerLocked(name string) bool {
 // ensureConnectionPool lazily creates a connection pool if one does not exist.
 // This allows AddServer to work even if LoadTools was never called.
 func (m *MCPToolManager) ensureConnectionPool() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.connectionPool != nil {
 		return
 	}
@@ -922,10 +938,15 @@ func (m *MCPToolManager) taskClient(serverName string) (*client.Client, error) {
 	return c, nil
 }
 
-// GetTools returns all loaded MCP tools from all configured MCP servers.
-// Tools are returned with their prefixed names (serverName__toolName) to ensure uniqueness.
+// GetTools returns a snapshot of all loaded MCP tools from all configured MCP
+// servers. Tools are returned with their prefixed names (serverName__toolName)
+// to ensure uniqueness.
 func (m *MCPToolManager) GetTools() []MCPTool {
-	return m.tools
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	result := make([]MCPTool, len(m.tools))
+	copy(result, m.tools)
+	return result
 }
 
 // GetPrompts returns all prompts discovered from connected MCP servers.

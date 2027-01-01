@@ -747,43 +747,27 @@ func (r *ModelsRegistry) getRequiredEnvVars(provider string) ([]string, error) {
 // variables. Returns nil for providers not in the registry (unknown
 // providers are assumed to handle auth themselves or via --provider-api-key).
 func (r *ModelsRegistry) ValidateEnvironment(provider string, apiKey string) error {
+	if apiKey != "" {
+		return nil
+	}
+	var store *auth.CredentialStore
+	if cm, err := auth.NewCredentialManager(); err == nil {
+		store, _ = cm.LoadCredentials()
+	}
+	return r.ValidateEnvironmentWithStore(provider, apiKey, store)
+}
+
+// ValidateEnvironmentWithStore is like ValidateEnvironment, but checks stored
+// credentials against an already-loaded CredentialStore instead of reading and
+// parsing credentials.json on every call. Callers validating multiple providers
+// in a loop should load the store once and pass it here.
+func (r *ModelsRegistry) ValidateEnvironmentWithStore(provider string, apiKey string, store *auth.CredentialStore) error {
 	provider = catalogProviderID(provider)
 	if apiKey != "" {
 		return nil
 	}
 
-	// For anthropic, also check stored credentials (OAuth / API key)
-	// since auth resolution goes through the credential manager, not
-	// just environment variables.
-	if provider == "anthropic" {
-		if cm, err := auth.NewCredentialManager(); err == nil {
-			if has, _ := cm.HasAnthropicCredentials(); has {
-				return nil
-			}
-		}
-	}
-
-	// For openai, check stored credentials (OAuth / API key)
-	if provider == "openai" {
-		if cm, err := auth.NewCredentialManager(); err == nil {
-			if has, _ := cm.HasOpenAICredentials(); has {
-				return nil
-			}
-		}
-	}
-
-	// For GitHub Copilot, check stored GitHub OAuth credentials.
-	if provider == copilotProviderID {
-		if cm, err := auth.NewCredentialManager(); err == nil {
-			if has, _ := cm.HasCopilotCredentials(); has {
-				return nil
-			}
-		}
-	}
-
-	// Any provider may have an API key stored in the credentials file
-	// (via /connect or 'kit auth login <provider>').
-	if auth.LookupStoredAPIKey(provider) != "" {
+	if store != nil && store.HasStoredCredentials(provider) {
 		return nil
 	}
 

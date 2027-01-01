@@ -78,8 +78,8 @@ func executeReadFS(ctx context.Context, call fantasy.ToolCall, workDir string, i
 		// A FileSystem can hold files that are not on disk, such as a new
 		// file in an unsaved editor buffer. Ask it before giving up.
 		if fs != nil {
-			if text, fsErr := fs.ReadTextFile(ctx, absPath); fsErr == nil {
-				return formatReadText(text, args), nil
+			if resp, ok, fsErr := readFromFileSystem(ctx, fs, absPath, args); fsErr == nil && ok {
+				return resp, nil
 			}
 		}
 		return fantasy.NewTextErrorResponse(fmt.Sprintf("cannot access '%s': %v", args.Path, err)), nil
@@ -90,11 +90,11 @@ func executeReadFS(ctx context.Context, call fantasy.ToolCall, workDir string, i
 	}
 
 	if fs != nil && !looksLikeImage(absPath) {
-		text, err := fs.ReadTextFile(ctx, absPath)
+		resp, _, err := readFromFileSystem(ctx, fs, absPath, args)
 		if err != nil {
 			return fantasy.NewTextErrorResponse(fmt.Sprintf("failed to read file: %v", err)), nil
 		}
-		return formatReadText(text, args), nil
+		return resp, nil
 	}
 
 	// Open the file once: sniff the leading bytes to detect images, then either
@@ -328,6 +328,80 @@ func countRemainingLines(r *bufio.Reader) (int, error) {
 			return 0, err
 		}
 	}
+}
+
+// readFromFileSystem reads text through fs, using RangeFileSystem when
+// available to request only the needed line window plus one lookahead line so
+// large files do not cross the transport whole.
+func readFromFileSystem(ctx context.Context, fs FileSystem, absPath string, args readArgs) (fantasy.ToolResponse, bool, error) {
+	if rfs, ok := fs.(RangeFileSystem); ok {
+		startLine := 1
+		if args.Offset > 0 {
+			startLine = args.Offset
+		}
+		maxLines := defaultMaxLines
+		if args.Limit > 0 {
+			maxLines = min(args.Limit, defaultMaxLines)
+		}
+		// Request one extra line to detect whether more lines remain after the
+		// requested window.
+		text, err := rfs.ReadTextFileRange(ctx, absPath, startLine, maxLines+1)
+		if err != nil {
+			return fantasy.ToolResponse{}, false, err
+		}
+		return formatReadRangeText(text, startLine, maxLines), true, nil
+	}
+	text, err := fs.ReadTextFile(ctx, absPath)
+	if err != nil {
+		return fantasy.ToolResponse{}, false, err
+	}
+	return formatReadText(text, args), true, nil
+}
+
+// formatReadRangeText numbers lines for a pre-sliced window starting at the
+// 1-based startLine. The caller requested maxLines+1 lines; if more than
+// maxLines lines are present, hasMore is true and a continuation hint is
+// appended.
+//
+// Line splitting preserves trailing empty lines accurately: each line in text
+// that is terminated by '\n' produces one line (so "a\n" is 1 line ["a"],
+// "a\n\n" is 2 lines ["a", ""], and "a\n\nb\n" sliced to 2 lines is "a\n\n" ->
+// 2 lines ["a", ""]). An empty string is 0 lines.
+func formatReadRangeText(text string, startLine, maxLines int) fantasy.ToolResponse {
+	if text == "" {
+		if startLine > 1 {
+			return fantasy.NewTextResponse(fmt.Sprintf("offset %d exceeds file length", startLine))
+		}
+		return fantasy.NewTextResponse("1: \n")
+	}
+	lines := splitRangeLines(text)
+	hasMore := false
+	if len(lines) > maxLines {
+		hasMore = true
+		lines = lines[:maxLines]
+	}
+
+	var result strings.Builder
+	for i, line := range lines {
+		fmt.Fprintf(&result, "%d: %s\n", startLine+i, line)
+	}
+
+	tr := truncateHead(result.String(), 0, defaultMaxBytes)
+	shown := min(len(lines), tr.Kept)
+	if hasMore || shown < len(lines) {
+		tr.Content += fmt.Sprintf("\n[showing lines %d-%d (more lines available). Use offset=%d to continue reading]",
+			startLine, startLine+shown-1, startLine+shown)
+	}
+	return fantasy.NewTextResponse(tr.Content)
+}
+
+// splitRangeLines splits a line-terminated window into individual lines.
+// Unlike strings.Split, it strips only the single trailing '\n' terminator of
+// the last line (if present) so an explicit blank line followed by '\n'
+// (e.g. "a\n\n") is preserved as ["a", ""] rather than collapsed to ["a"].
+func splitRangeLines(text string) []string {
+	text = strings.TrimSuffix(text, "\n")
+	return strings.Split(text, "\n")
 }
 
 // formatReadText numbers the lines of a text file and applies the offset
