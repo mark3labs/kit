@@ -178,35 +178,44 @@ func (p *MCPConnectionPool) GetConnectionWithHealthCheck(ctx context.Context, se
 		// HealthCheckInterval and MaxIdleTime — reuse directly without an extra
 		// tools/list round-trip or taking the pool write lock.
 		if healthy && idle < p.config.HealthCheckInterval && idle < p.config.MaxIdleTime {
+			p.mu.RLock()
+			stillCurrent := p.connections[serverName] == conn
 			conn.mu.Lock()
-			conn.lastUsed = time.Now()
-			conn.mu.Unlock()
-			if p.debugLogger != nil && p.debugLogger.IsDebugEnabled() {
-				p.debugLogger.LogDebug(fmt.Sprintf("[POOL] Reusing healthy connection for %s", serverName))
+			stillHealthy := conn.isHealthy && time.Since(conn.lastUsed) < p.config.MaxIdleTime
+			if stillCurrent && stillHealthy {
+				conn.lastUsed = time.Now()
 			}
-			return conn, nil
-		}
-
-		// Connection is healthy but has been idle past HealthCheckInterval:
-		// probe it outside p.mu so other servers are not blocked.
-		if healthy && idle < p.config.MaxIdleTime {
+			conn.mu.Unlock()
+			p.mu.RUnlock()
+			if stillCurrent && stillHealthy {
+				if p.debugLogger != nil && p.debugLogger.IsDebugEnabled() {
+					p.debugLogger.LogDebug(fmt.Sprintf("[POOL] Reusing healthy connection for %s", serverName))
+				}
+				return conn, nil
+			}
+			// Connection changed state concurrently; fall through to the slow path.
+		} else if healthy && idle < p.config.MaxIdleTime {
+			// Connection is healthy but has been idle past HealthCheckInterval:
+			// probe it outside p.mu so other servers are not blocked.
 			if p.performHealthCheck(ctx, conn) {
-				// Re-verify under p.mu that another caller has not closed and
-				// replaced conn while our probe was in flight.
+				// Re-verify under p.mu and conn.mu that another caller has not
+				// marked conn unhealthy or replaced it while our probe ran.
 				p.mu.RLock()
 				stillCurrent := p.connections[serverName] == conn
-				if stillCurrent {
-					conn.mu.Lock()
+				conn.mu.Lock()
+				stillHealthy := conn.isHealthy
+				if stillCurrent && stillHealthy {
 					conn.lastUsed = time.Now()
-					conn.mu.Unlock()
-					p.mu.RUnlock()
+				}
+				conn.mu.Unlock()
+				p.mu.RUnlock()
+				if stillCurrent && stillHealthy {
 					if p.debugLogger != nil && p.debugLogger.IsDebugEnabled() {
 						p.debugLogger.LogDebug(fmt.Sprintf("[POOL] Reusing healthy connection for %s", serverName))
 					}
 					return conn, nil
 				}
-				p.mu.RUnlock()
-				// Fall through to the slow path to pick up the replacement.
+				// Fall through to the slow path to pick up or create a replacement.
 			} else {
 				if p.debugLogger != nil && p.debugLogger.IsDebugEnabled() {
 					p.debugLogger.LogDebug(fmt.Sprintf("[POOL] Connection %s failed health check, removing", serverName))
